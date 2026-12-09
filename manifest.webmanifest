@@ -1,0 +1,17 @@
+{
+  "name": "Get It Together",
+  "short_name": "Get It Together",
+  "description": "A planner for getting it together, one tiny step at a time.",
+  "start_url": "./",
+  "scope": "./",
+  "display": "standalone",
+  "background_color": "#F5F5DD",
+  "theme_color": "#F5F5DD",
+  "icons": [
+    {
+      "src": "icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    }
+  ]
+}
