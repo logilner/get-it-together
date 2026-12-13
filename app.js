@@ -1,7 +1,7 @@
 'use strict';
 
 /* =========================================================
-   Get It Together — v1
+   Get It Together — v2
    Everything is saved in this browser (localStorage) for now.
    ========================================================= */
 
@@ -98,9 +98,17 @@ function defaultState() {
 function load() {
   try {
     const raw = localStorage.getItem(STORE_KEY);
-    if (raw) return Object.assign(defaultState(), JSON.parse(raw));
+    if (raw) return migrate(Object.assign(defaultState(), JSON.parse(raw)));
   } catch (e) { /* storage unavailable */ }
   return defaultState();
+}
+function migrate(s) {
+  s.goals.forEach(g => {
+    if (!g.type) g.type = 'project';
+    if (!g.createdAt) g.createdAt = todayISO();
+    if (g.type === 'habit') setupHabit(g, false);
+  });
+  return s;
 }
 function save() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
@@ -118,7 +126,7 @@ function tasksForDay(date) {
   return [...timed, ...untimed];
 }
 function dumpTasks() {
-  return state.tasks.filter(t => !t.date).sort((a, b) =>
+  return state.tasks.filter(t => !t.date && !t.archived).sort((a, b) =>
     (a.done - b.done) ||
     ((b.missedFrom ? 1 : 0) - (a.missedFrom ? 1 : 0)) ||
     (a.order - b.order));
@@ -137,6 +145,7 @@ function moveTask(id, date, orderedIds) {
   if (!t) return;
   if (t.date !== date) t.time = null;      // changing days clears the time
   t.date = date;
+  t.archived = false;
   if (date) t.missedFrom = null;
   if (orderedIds && orderedIds.includes(id)) {
     orderedIds.forEach((x, i) => { const k = task(x); if (k) k.order = i; });
@@ -151,6 +160,62 @@ function goalProgress(g) {
   return { total: ts.length, done, pct: ts.length ? done / ts.length : 0 };
 }
 
+/* habits: a goal you repeat. Progress is check-ins this month toward a monthly target. */
+const MONTH_LONG = ['January', 'February', 'March', 'April', 'May', 'June', 'July', 'August', 'September', 'October', 'November', 'December'];
+const monthKey = s => s.slice(0, 7);
+const daysIn = mk => { const [y, m] = mk.split('-').map(Number); return new Date(y, m, 0).getDate(); };
+const monthName = mk => MONTH_LONG[Number(mk.slice(5, 7)) - 1];
+const nextMonth = mk => { let [y, m] = mk.split('-').map(Number); m++; if (m > 12) { m = 1; y++; } return `${y}-${pad(m)}`; };
+const PLACES = { planner: 'Weekly planner', morning: 'Morning routine', night: 'Night routine', none: 'Only on the Goals page' };
+
+function setupHabit(g, fresh) {
+  if (fresh || !g.target) g.target = daysIn(monthKey(todayISO()));
+  if (!Array.isArray(g.days)) g.days = [0, 1, 2, 3, 4, 5, 6];
+  if (!g.place) g.place = 'planner';
+  g.checkins = g.checkins || {};
+  g.celebrated = g.celebrated || {};
+}
+const isHabit = g => g && g.type === 'habit';
+const activeHabit = g => isHabit(g) && !g.paused && !g.achieved;
+function monthCount(g, mk) {
+  return Object.keys(g.checkins || {}).filter(d => d.startsWith(mk) && g.checkins[d]).length;
+}
+function habitHistory(g) {
+  const cur = monthKey(todayISO());
+  let mk = monthKey(g.createdAt || todayISO()), total = 0, streak = 0;
+  while (mk < cur) {
+    if (monthCount(g, mk) >= g.target) { total++; streak++; } else streak = 0;
+    mk = nextMonth(mk);
+  }
+  if (monthCount(g, cur) >= g.target) { total++; streak++; }
+  return { total, streak };
+}
+// habits that show up on a given day in a given place (planner / morning / night)
+function habitsFor(place, date) {
+  return state.goals.filter(g => activeHabit(g) && g.place === place && g.days.includes(dowIndex(date)) && date >= (g.createdAt || ''));
+}
+// one check-in per day, max. Returns 'celebrate' when this check-in hits the monthly target.
+function toggleCheckin(gid, date) {
+  const g = goal(gid);
+  if (!g) return false;
+  setupHabit(g, false);
+  if (g.checkins[date]) delete g.checkins[date]; else g.checkins[date] = true;
+  syncRoutines(date);
+  save();
+  if (!g.checkins[date]) return false;
+  const mk = monthKey(date);
+  if (monthCount(g, mk) >= g.target && !g.celebrated[mk]) { g.celebrated[mk] = true; save(); return 'celebrate'; }
+  toast(`🔁 ${g.title}: ${monthCount(g, mk)}/${g.target} this month`);
+  return true;
+}
+function goalMeta(g, p) {
+  if (isHabit(g)) {
+    const h = habitHistory(g);
+    return h.total ? `🔥 ${h.total} month${h.total > 1 ? 's' : ''} completed` : 'Habit';
+  }
+  return `${p.done}/${p.total} tasks`;
+}
+
 /* routines */
 const routineName = k => (k === 'morning' ? 'Morning routine' : 'Night routine');
 const routineIcon = k => (k === 'morning' ? '☀️' : '🌙');
@@ -161,13 +226,29 @@ function editLog(k, date) {
   state.routineLog[date][k] = state.routineLog[date][k] || { checked: {}, done: false };
   return state.routineLog[date][k];
 }
+// every step for a routine on a day: your saved steps + any habits placed in this routine
+function routineSteps(k, date) {
+  const log = getLog(k, date);
+  const items = state.routines[k].items.map(i => ({ key: i.id, title: i.title, done: !!log.checked[i.id] }));
+  const habits = habitsFor(k, date).map(g => ({ key: 'h:' + g.id, title: g.title, habit: g, done: !!g.checkins[date] }));
+  return [...items, ...habits];
+}
+function syncRoutines(date) {
+  ['morning', 'night'].forEach(k => {
+    const steps = routineSteps(k, date);
+    if (!steps.length) return;
+    const all = steps.every(x => x.done);
+    const log = getLog(k, date);
+    if (all !== log.done) editLog(k, date).done = all;
+  });
+}
 function routineStreak(k) {
   let n = 0;
   for (let i = 0; i < 7; i++) if (getLog(k, addDays(todayISO(), -i)).done) n++;
   return n;
 }
 
-/* unfinished tasks from past days go back to the dump list with a ❗ */
+/* unfinished tasks from past days go back to the master list with a ❗ */
 function rollover() {
   const t = todayISO();
   let n = 0;
@@ -242,8 +323,8 @@ function taskRow(t) {
 }
 
 function routineRow(k, date) {
-  const r = state.routines[k], log = getLog(k, date), time = routineTime(k, date);
-  const n = r.items.length, c = r.items.filter(i => log.checked[i.id]).length;
+  const log = getLog(k, date), time = routineTime(k, date);
+  const steps = routineSteps(k, date), n = steps.length, c = steps.filter(x => x.done).length;
   return `
   <li class="task routine ${k} ${log.done ? 'done' : ''}">
     <span class="grip r-icon" aria-hidden="true">${routineIcon(k)}</span>
@@ -255,12 +336,26 @@ function routineRow(k, date) {
   </li>`;
 }
 
+function habitRow(g, date) {
+  const done = !!g.checkins[date];
+  return `
+  <li class="task habit has-goal ${done ? 'done' : ''}" style="--pill:${rgba(g.color, 0.32)}">
+    <span class="grip r-icon" aria-hidden="true">🔁</span>
+    <button class="task-main" data-goal="${g.id}">
+      <span class="label">${esc(g.title)}</span>
+      <span class="meta">${monthCount(g, monthKey(date))}/${g.target}</span>
+    </button>
+    <button class="check" data-checkin="${g.id}" data-date="${date}" aria-label="Check in ${esc(g.title)}">${CHECK_SVG}</button>
+  </li>`;
+}
+
 function dayColumn(date) {
   const { num, dow } = dayLabel(date), t = todayISO();
   return `
   <section class="day ${date === t ? 'today' : ''} ${date < t ? 'past' : ''}">
     <header class="day-head" data-drop-day="${date}"><span class="num">${num}</span><span class="dow">${dow}</span></header>
     <ul class="list routines">${routineRow('morning', date)}</ul>
+    ${habitsFor('planner', date).length ? `<ul class="list habits">${habitsFor('planner', date).map(g => habitRow(g, date)).join('')}</ul>` : ''}
     <ul class="list" data-drop="${date}">${tasksForDay(date).map(taskRow).join('')}</ul>
     <ul class="list routines">${routineRow('night', date)}</ul>
     <form class="quick-add" data-form="add" data-key="${date}">
@@ -275,12 +370,12 @@ function dumpPanel(mobile) {
   return `
   <aside class="dump">
     <div class="dump-head">
-      <h2>Dump list</h2>
-      ${mobile ? '<button class="x" data-sheet aria-label="Close dump list">✕</button>' : ''}
+      <h2>Master list</h2>
+      ${mobile ? '<button class="x" data-sheet aria-label="Close master list">✕</button>' : ''}
     </div>
-    <p class="hint">Brain-dump everything here, then drag it onto a day.</p>
+    <p class="hint">Everything you need to do. Drag tasks onto a day when you're ready.</p>
     <form class="quick-add big" data-form="add" data-key="dump">
-      <input name="t" placeholder="+ Add a task" autocomplete="off" enterkeyhint="done" aria-label="Add a task to the dump list">
+      <input name="t" placeholder="+ Add a task" autocomplete="off" enterkeyhint="done" aria-label="Add a task to the master list">
     </form>
     <ul class="list" data-drop="dump">${list.map(taskRow).join('')}</ul>
     ${!list.length ? '<p class="empty-small">All clear! 🎉</p>' : ''}
@@ -308,7 +403,7 @@ function weekMobile() {
   return `
   <div class="tabs">${tabs}</div>
   <main class="mob">${dayColumn(ui.selDay)}</main>
-  <button class="dump-fab ${ui.sheet ? 'hide' : ''}" data-sheet>🗂 Dump list <span class="count">${n}</span></button>
+  <button class="dump-fab ${ui.sheet ? 'hide' : ''}" data-sheet>🗂 Master list <span class="count">${n}</span></button>
   <div class="sheet ${ui.sheet ? 'open' : ''}">${dumpPanel(true)}</div>`;
 }
 
@@ -329,6 +424,11 @@ function ring(pct, color, label, sub, size = 'md') {
 function goalRingFor(g, size) {
   const p = goalProgress(g);
   if (g.achieved) return ring(1, g.color, 'Achieved!', '', size);
+  if (isHabit(g)) {
+    const mk = monthKey(todayISO()), c = monthCount(g, mk);
+    if (g.paused) return ring(Math.min(1, c / g.target), '#B9B1C4', 'Paused', '', size);
+    return ring(Math.min(1, c / g.target), g.color, `${c}/${g.target}`, monthName(mk).slice(0, 3), size);
+  }
   if (g.paused) return ring(p.pct, '#B9B1C4', 'Paused', '', size);
   return ring(p.pct, g.color, `${Math.round(p.pct * 100)}%`, 'progress', size);
 }
@@ -339,7 +439,7 @@ function goalsView() {
     return `<button class="goal-card ${g.paused && !g.achieved ? 'paused' : ''} ${g.achieved ? 'achieved' : ''}" data-goal="${g.id}">
       ${goalRingFor(g)}
       <span class="g-title">${esc(g.title)}</span>
-      <span class="g-meta">${p.done}/${p.total} tasks${g.reward ? ' · 🎁' : ''}</span>
+      <span class="g-meta">${goalMeta(g, p)}</span>
     </button>`;
   }).join('');
   return `
@@ -354,14 +454,20 @@ function goalsView() {
 }
 
 /* ---------- modals ---------- */
+let modalBusy = false; // a focused input can fire "change" while it's being replaced; don't re-render inside that
 function renderModal() {
+  if (modalBusy) return;
+  modalBusy = true;
+  try { drawModal(); } finally { modalBusy = false; }
+}
+function drawModal() {
   const root = document.getElementById('modal-root');
   const m = ui.modal;
   if (!m) { root.innerHTML = ''; document.body.classList.remove('modal-open'); return; }
   let inner = '';
-  if (m.type === 'task') { const t = task(m.id); if (!t) { closeModal(); return; } inner = taskModal(t); }
+  if (m.type === 'task') { const t = task(m.id); if (!t) { ui.modal = null; root.innerHTML = ''; document.body.classList.remove('modal-open'); return; } inner = taskModal(t); }
   if (m.type === 'routine') inner = routineModal(m.kind, m.date, m.edit);
-  if (m.type === 'goal') { const g = goal(m.id); if (!g) { closeModal(); return; } inner = goalModal(g); }
+  if (m.type === 'goal') { const g = goal(m.id); if (!g) { ui.modal = null; root.innerHTML = ''; document.body.classList.remove('modal-open'); return; } inner = goalModal(g); }
   if (m.type === 'timer') inner = timerModal();
   if (m.type === 'celebrate') inner = celebrateModal();
   const prev = root.querySelector('.modal');
@@ -379,7 +485,7 @@ function closeModal() {
 }
 
 function taskModal(t) {
-  const goals = state.goals.filter(g => !g.achieved || g.id === t.goalId);
+  const goals = state.goals.filter(g => !isHabit(g) && (!g.achieved || g.id === t.goalId));
   const doneSteps = t.subtasks.filter(s => s.done).length;
   return `
   <div class="m-head">
@@ -390,7 +496,7 @@ function taskModal(t) {
   <div class="fields">
     <div class="field"><span>Day</span><div class="inline">
       <input type="date" data-tfield="date" value="${t.date || ''}" aria-label="Day">
-      ${t.date ? '<button class="chip" data-tact="to-dump">Back to dump list</button>' : ''}
+      ${t.date ? '<button class="chip" data-tact="to-dump">Back to master list</button>' : ''}
     </div></div>
     <div class="field"><span>Time</span><div class="inline">
       <input type="time" data-tfield="time" value="${t.time || ''}" ${t.date ? '' : 'disabled'} aria-label="Time">
@@ -402,7 +508,7 @@ function taskModal(t) {
         <option value="">No goal</option>
         ${goals.map(g => `<option value="${g.id}" ${g.id === t.goalId ? 'selected' : ''}>${esc(g.title)}</option>`).join('')}
       </select>
-      ${!state.goals.length ? '<small>Make goals on the Goals page.</small>' : ''}
+      ${!goals.length ? '<small>Make a project goal on the Goals page.</small>' : ''}
     </div></div>
   </div>
   <div class="steps">
@@ -423,9 +529,10 @@ function taskModal(t) {
 }
 
 function routineModal(k, date, editing) {
-  const r = state.routines[k], log = getLog(k, date), time = routineTime(k, date);
+  const r = state.routines[k], time = routineTime(k, date);
   const override = state.routineTimes[date] && state.routineTimes[date][k];
-  editing = editing || !r.items.length;
+  const steps = routineSteps(k, date), habitSteps = steps.filter(x => x.habit);
+  editing = editing || !steps.length;
   const streak = routineStreak(k);
   return `
   <div class="m-head">
@@ -453,14 +560,16 @@ function routineModal(k, date, editing) {
           <button class="x sm" data-ritem-del="${it.id}" aria-label="Delete step">✕</button>
         </li>`).join('')}</ul>
       <form data-form="ritem-add"><input name="t" placeholder="${k === 'morning' ? '+ Add a step (like “brush teeth”)' : '+ Add a step (like “phone on charger”)'}" autocomplete="off" enterkeyhint="done"></form>
-      ${r.items.length ? '<button class="btn ghost full" data-ract="done-editing">Done editing</button>' : ''}
+      ${habitSteps.length ? `<ul class="habit-steps">${habitSteps.map(x => `<li>🔁 ${esc(x.title)} <small>from your goals</small></li>`).join('')}</ul>` : ''}
+      ${steps.length ? '<button class="btn ghost full" data-ract="done-editing">Done editing</button>' : ''}
     </div>` : `
     <div class="steps">
-      <h4>Today’s checklist <small>${r.items.filter(i => log.checked[i.id]).length}/${r.items.length}</small></h4>
-      <ul>${r.items.map(it => `
-        <li class="${log.checked[it.id] ? 'done' : ''}">
-          <button class="check sm" data-ritem-toggle="${it.id}" aria-label="Toggle step">${CHECK_SVG}</button>
-          <span class="step-text">${esc(it.title)}</span>
+      <h4>Today’s checklist <small>${steps.filter(x => x.done).length}/${steps.length}</small></h4>
+      <ul>${steps.map(x => `
+        <li class="${x.done ? 'done' : ''} ${x.habit ? 'is-habit' : ''}" ${x.habit ? `style="--pill:${rgba(x.habit.color, 0.32)}"` : ''}>
+          ${x.habit
+            ? `<button class="check sm" data-checkin="${x.habit.id}" data-date="${date}" aria-label="Check in">${CHECK_SVG}</button><span class="step-text"><span class="hpill">🔁 ${esc(x.title)}</span></span>`
+            : `<button class="check sm" data-ritem-toggle="${x.key}" aria-label="Toggle step">${CHECK_SVG}</button><span class="step-text">${esc(x.title)}</span>`}
         </li>`).join('')}</ul>
       <button class="link" data-ract="edit">✏️ Edit routine steps</button>
     </div>`}
@@ -468,24 +577,62 @@ function routineModal(k, date, editing) {
 }
 
 function goalModal(g) {
-  const ts = state.tasks.filter(t => t.goalId === g.id).sort((a, b) => a.done - b.done);
-  return `
+  const habit = isHabit(g);
+  const top = `
   <div class="m-head">
     <textarea class="title-input" data-gfield="title" rows="1" aria-label="Goal name">${esc(g.title)}</textarea>
     <button class="x" data-close aria-label="Close">✕</button>
   </div>
+  <div class="seg" role="group" aria-label="Goal type">
+    <button class="${habit ? '' : 'on'}" data-gtype="project">📋 Project<small>different tasks</small></button>
+    <button class="${habit ? 'on' : ''}" data-gtype="habit">🔁 Habit<small>repeat it</small></button>
+  </div>
   <div class="goal-hero">${goalRingFor(g, 'lg')}</div>
   <div class="fields">
-    <div class="field"><span>Type</span><div class="inline">
-      <select data-gfield="category" aria-label="Category">${CATEGORIES.map(c => `<option ${c === g.category ? 'selected' : ''}>${c}</option>`).join('')}</select>
+    <div class="field"><span>Area</span><div class="inline">
+      <select data-gfield="category" aria-label="Area of life">${CATEGORIES.map(c => `<option ${c === g.category ? 'selected' : ''}>${c}</option>`).join('')}</select>
     </div></div>
     <div class="field"><span>Color</span><div class="swatches">
       ${SWATCHES.map(s => `<button class="swatch ${s.toLowerCase() === g.color.toLowerCase() ? 'on' : ''}" style="background:${s}" data-swatch="${s}" aria-label="Color ${s}"></button>`).join('')}
       <label class="custom-color" title="Pick any color"><input type="color" data-gfield="color" value="${g.color}" aria-label="Custom color"></label>
     </div></div>
     <div class="field"><span>Reward</span><div class="inline">
-      <input class="grow" data-gfield="reward" value="${esc(g.reward)}" placeholder="What you get when you achieve it 🎁" aria-label="Reward">
+      <input class="grow" data-gfield="reward" value="${esc(g.reward)}" placeholder="${habit ? 'Your treat each month you hit it' : 'Your treat when you achieve it'}" aria-label="Reward">
+    </div></div>`;
+  const actions = `
+  <div class="m-actions">
+    ${g.achieved
+      ? '<button class="btn ghost" data-gact="unachieve">Not achieved yet</button>'
+      : `<button class="btn primary" data-gact="achieve">Mark achieved 🎉</button>
+         <button class="btn ghost" data-gact="pause">${g.paused ? '▶ Unpause' : '⏸ Pause'}</button>`}
+    <button class="btn ghost danger" data-gact="delete">Delete</button>
+  </div>`;
+
+  if (habit) {
+    const mk = monthKey(todayISO()), h = habitHistory(g);
+    return `${top}
+    <div class="field"><span>Goal</span><div class="inline">
+      <input type="number" class="num" min="1" max="31" inputmode="numeric" data-gfield="target" value="${g.target}" aria-label="Times per month">
+      <small>times in ${monthName(mk)} (${daysIn(mk)} days)</small>
     </div></div>
+    <div class="field"><span>Show in</span><div class="inline">
+      <select data-gfield="place" aria-label="Where it shows up">${Object.entries(PLACES).map(([k, v]) => `<option value="${k}" ${g.place === k ? 'selected' : ''}>${v}</option>`).join('')}</select>
+    </div></div>
+    ${g.place !== 'none' ? `<div class="field"><span>Days</span><div class="daypick">
+      ${DOW.map((d, i) => `<button class="${g.days.includes(i) ? 'on' : ''}" data-hday="${i}" aria-label="${DOW_LONG[i]}">${d.slice(0, 2)}</button>`).join('')}
+    </div></div>` : ''}
+  </div>
+  <div class="steps">
+    <h4>${monthName(mk)} <small>${monthCount(g, mk)}/${g.target}</small></h4>
+    <p class="hint">Tap a day to check in (or undo). Checking it off anywhere counts here too.</p>
+    ${monthGrid(g)}
+    <p class="streak">${h.total ? `🔥 ${h.streak} month${h.streak === 1 ? '' : 's'} in a row · ${h.total} completed total` : 'Hit your goal this month to start your streak.'}</p>
+  </div>
+  ${actions}`;
+  }
+
+  const ts = state.tasks.filter(t => t.goalId === g.id).sort((a, b) => a.done - b.done);
+  return `${top}
   </div>
   <div class="steps">
     <h4>Tasks for this goal <small>${ts.filter(t => t.done).length}/${ts.length}</small></h4>
@@ -494,26 +641,31 @@ function goalModal(g) {
       <li class="${t.done ? 'done' : ''}">
         <button class="check sm" data-toggle="${t.id}" aria-label="Toggle task">${CHECK_SVG}</button>
         <button class="step-text linkish" data-open="${t.id}">${esc(t.title)}</button>
-        <small class="when">${t.date ? shortDay(t.date) : 'Dump list'}</small>
+        <small class="when">${t.date ? shortDay(t.date) : (t.archived ? 'Done' : 'Master list')}</small>
       </li>`).join('')}</ul>
     <form data-form="gtask-add"><input name="t" placeholder="+ Add a task for this goal" autocomplete="off" enterkeyhint="done"></form>
   </div>
-  <div class="m-actions">
-    ${g.achieved
-      ? '<button class="btn ghost" data-gact="unachieve">Not achieved yet</button>'
-      : `<button class="btn primary" data-gact="achieve">Mark achieved 🎉</button>
-         <button class="btn ghost" data-gact="pause">${g.paused ? '▶ Unpause' : '⏸ Pause'}</button>`}
-    <button class="btn ghost danger" data-gact="delete">Delete</button>
-  </div>`;
+  ${actions}`;
+}
+
+function monthGrid(g) {
+  const t = todayISO(), mk = monthKey(t), lead = dowIndex(`${mk}-01`);
+  let cells = '';
+  for (let i = 0; i < lead; i++) cells += '<span></span>';
+  for (let d = 1; d <= daysIn(mk); d++) {
+    const ds = `${mk}-${pad(d)}`;
+    cells += `<button class="mday ${g.checkins[ds] ? 'on' : ''} ${ds === t ? 'today' : ''}" style="--c:${g.color}" data-checkin="${g.id}" data-date="${ds}" ${ds > t ? 'disabled' : ''}>${d}</button>`;
+  }
+  return `<div class="mgrid">${DOW.map(d => `<span class="mh">${d[0]}</span>`).join('')}${cells}</div>`;
 }
 
 function celebrateModal() {
-  const g = goal(ui.modal.id);
+  const g = goal(ui.modal.id), mk = ui.modal.month;
   return `
   <div class="celebrate-body">
     <div class="confetti">🎉</div>
-    <h3>Goal achieved!</h3>
-    <p class="big">${esc(g ? g.title : '')}</p>
+    <h3>${mk ? `You hit it for ${monthName(mk)}!` : 'Goal achieved!'}</h3>
+    <p class="big">${esc(g ? g.title : '')}${mk && g ? ` · ${monthCount(g, mk)}/${g.target}` : ''}</p>
     ${g && g.reward ? `<div class="reward">🎁 Your reward:<strong>${esc(g.reward)}</strong><span>You earned it. Go get it.</span></div>` : '<p class="hint">You did that. Be proud of yourself for a sec.</p>'}
     <button class="btn primary full" data-close>Heck yes</button>
   </div>`;
@@ -591,6 +743,7 @@ function toggleTask(id) {
   const t = task(id);
   if (!t) return;
   t.done = !t.done;
+  if (!t.done) t.archived = false;
   if (t.done) { t.subtasks.forEach(s => { s.done = true; }); toast(pick(CHEERS)); }
   save();
 }
@@ -616,18 +769,41 @@ document.addEventListener('click', e => {
   }
   if (d.sel) { ui.selDay = d.sel; render(); return; }
   if (d.sheet !== undefined) { ui.sheet = !ui.sheet; render(); return; }
-  if (d.clearDone !== undefined) { state.tasks = state.tasks.filter(t => t.date || !t.done); save(); render(); return; }
+  if (d.clearDone !== undefined) {
+    // finished tasks linked to a goal stay saved (so the goal keeps its progress), they just leave the list
+    state.tasks = state.tasks.filter(t => t.date || !t.done || t.goalId);
+    state.tasks.forEach(t => { if (!t.date && t.done) t.archived = true; });
+    save(); render(); return;
+  }
   if (d.close !== undefined) { closeModal(); return; }
 
   if (d.open) { openModal({ type: 'task', id: d.open }); return; }
   if (d.toggle) { toggleTask(d.toggle); render(); if (ui.modal) renderModal(); return; }
 
+  if (d.checkin) {
+    const res = toggleCheckin(d.checkin, d.date);
+    render();
+    if (res === 'celebrate') openModal({ type: 'celebrate', id: d.checkin, month: monthKey(d.date) });
+    else if (ui.modal) renderModal();
+    return;
+  }
+
   if (d.routine) { openModal({ type: 'routine', kind: d.routine, date: d.date, edit: false }); return; }
   if (d.rtoggle) {
     const log = editLog(d.rtoggle, d.date);
     log.done = !log.done;
-    if (log.done) { state.routines[d.rtoggle].items.forEach(i => { log.checked[i.id] = true; }); toast(`${routineIcon(d.rtoggle)} ${routineName(d.rtoggle)} done!`); }
-    save(); render(); return;
+    let party = null;
+    if (log.done) {
+      state.routines[d.rtoggle].items.forEach(i => { log.checked[i.id] = true; });
+      habitsFor(d.rtoggle, d.date).forEach(g => { if (!g.checkins[d.date] && toggleCheckin(g.id, d.date) === 'celebrate') party = g.id; });
+      log.done = true;
+      toast(`${routineIcon(d.rtoggle)} ${routineName(d.rtoggle)} done!`);
+    } else {
+      log.checked = {};
+    }
+    save(); render();
+    if (party) openModal({ type: 'celebrate', id: party, month: monthKey(d.date) });
+    return;
   }
 
   /* task modal */
@@ -663,7 +839,8 @@ document.addEventListener('click', e => {
       const log = editLog(kind, date);
       log.checked[d.ritemToggle] = !log.checked[d.ritemToggle];
       const was = log.done;
-      log.done = r.items.length > 0 && r.items.every(i => log.checked[i.id]);
+      const steps = routineSteps(kind, date);
+      log.done = steps.length > 0 && steps.every(x => x.done);
       if (log.done && !was) toast(`${routineIcon(kind)} ${routineName(kind)} done!`);
       save(); renderModal(); render(); return;
     }
@@ -677,7 +854,7 @@ document.addEventListener('click', e => {
 
   /* goals */
   if (d.newGoal !== undefined) {
-    const g = { id: uid(), title: 'New goal', category: CATEGORIES[0], color: SWATCHES[state.goals.length % SWATCHES.length], reward: '', paused: false, achieved: false };
+    const g = { id: uid(), type: 'project', title: 'New goal', category: CATEGORIES[0], color: SWATCHES[state.goals.length % SWATCHES.length], reward: '', paused: false, achieved: false, createdAt: todayISO() };
     state.goals.push(g); save(); render();
     openModal({ type: 'goal', id: g.id });
     const ti = document.querySelector('.title-input'); if (ti) { ti.focus(); ti.select(); }
@@ -687,6 +864,12 @@ document.addEventListener('click', e => {
   if (ui.modal && ui.modal.type === 'goal') {
     const g = goal(ui.modal.id);
     if (d.swatch) { g.color = d.swatch; save(); renderModal(); render(); return; }
+    if (d.gtype) { g.type = d.gtype; if (g.type === 'habit') setupHabit(g, !g.target); save(); renderModal(); render(); return; }
+    if (d.hday !== undefined) {
+      const i = Number(d.hday);
+      g.days = g.days.includes(i) ? g.days.filter(x => x !== i) : [...g.days, i].sort();
+      save(); renderModal(); render(); return;
+    }
     if (d.gact === 'pause') { g.paused = !g.paused; save(); renderModal(); render(); return; }
     if (d.gact === 'achieve') { g.achieved = true; g.paused = false; save(); render(); openModal({ type: 'celebrate', id: g.id }); return; }
     if (d.gact === 'unachieve') { g.achieved = false; save(); renderModal(); render(); return; }
@@ -790,6 +973,11 @@ function onField(e) {
     const g = goal(m.id);
     if (d.gfield === 'title' || d.gfield === 'reward') { g[d.gfield] = el.value.replace(/\n/g, ' '); save(); render(); return; }
     if (d.gfield === 'category' && e.type === 'change') { g.category = el.value; save(); render(); return; }
+    if (d.gfield === 'place' && e.type === 'change') { g.place = el.value; save(); renderModal(); render(); return; }
+    if (d.gfield === 'target' && e.type === 'change') {
+      g.target = Math.min(31, Math.max(1, parseInt(el.value, 10) || 1));
+      save(); renderModal(); render(); return;
+    }
     if (d.gfield === 'color') { g.color = el.value; save(); render(); if (e.type === 'change') renderModal(); return; }
   }
 }
@@ -939,7 +1127,7 @@ function checkNewDay() {
     const moved = rollover();
     ui.lastToday = todayISO();
     if (!drag) render();
-    if (moved) toast(`${moved} unfinished task${moved > 1 ? 's' : ''} moved back to your dump list`);
+    if (moved) toast(`${moved} unfinished task${moved > 1 ? 's' : ''} moved back to your master list`);
   }
 }
 document.addEventListener('visibilitychange', () => { if (!document.hidden) checkNewDay(); });
@@ -947,4 +1135,4 @@ setInterval(checkNewDay, 60000);
 
 const movedAtStart = rollover();
 render();
-if (movedAtStart) setTimeout(() => toast(`${movedAtStart} unfinished task${movedAtStart > 1 ? 's' : ''} moved back to your dump list`), 400);
+if (movedAtStart) setTimeout(() => toast(`${movedAtStart} unfinished task${movedAtStart > 1 ? 's' : ''} moved back to your master list`), 400);
