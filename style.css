@@ -396,3 +396,15 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; user-select:
 #toast .undo { color: var(--lilac); font-weight: 800; text-decoration: underline; text-underline-offset: 3px; }
 .field > div { min-width: 0; }
 .inline .grow { min-width: 0; width: 100%; }
+
+/* ---------- v5: sync + Google Calendar ---------- */
+.sync-status { font-weight: 800; font-size: 14.5px; margin: 6px 0 10px; line-height: 1.4; }
+.code-box { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; background: var(--ivory); border-radius: 14px; padding: 10px 12px; }
+.code { font-family: ui-monospace, 'SF Mono', Menlo, monospace; font-weight: 800; font-size: 17px; letter-spacing: .06em; flex: 1; min-width: 0; user-select: all; -webkit-user-select: all; }
+.btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+.code-form { display: flex; gap: 8px; margin-top: 10px; }
+.code-form input { flex: 1; min-width: 0; border: 1px solid var(--line); background: var(--ivory); border-radius: 12px; padding: 11px 12px; font-size: 16px; font-weight: 700; outline-color: var(--purple); }
+.steps-ol.small { font-size: 14px; font-weight: 600; margin: 8px 0; }
+.inline.ro { font-weight: 700; }
+.event.google { border-color: #A8C5EC; }
+.event.google .r-icon { font-size: 13px; }

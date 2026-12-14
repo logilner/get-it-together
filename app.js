@@ -1,7 +1,7 @@
 'use strict';
 
 /* =========================================================
-   Get It Together — v4 (settings, events, undo)
+   Get It Together — v5 (sync + Google Calendar)
    Everything is saved in this browser (localStorage) for now.
    ========================================================= */
 
@@ -95,7 +95,8 @@ function defaultState() {
     routineLog: {},   // { '2026-12-12': { morning: { checked: {itemId:true}, done: true } } }
     snoozes: [],      // [{ taskId, at }]  snoozed "time to start" reminders
     events: [],       // [{ id, title, date, start, end, location, ready, leave }]
-    settings: { morning: true, night: true },
+    settings: { morning: true, night: true, gcalUrl: '', gcalRemind: true },
+    gcalExtras: {},   // { googleEventId: { ready, leave } }
   };
 }
 function load() {
@@ -106,8 +107,10 @@ function load() {
   return defaultState();
 }
 function migrate(s) {
-  s.settings = Object.assign({ morning: true, night: true }, s.settings);
+  s.settings = Object.assign({ morning: true, night: true, gcalUrl: '', gcalRemind: true }, s.settings);
   s.events = s.events || [];
+  s.gcalExtras = s.gcalExtras || {};
+  s.snoozes = s.snoozes || [];
   s.goals.forEach(g => {
     if (!g.type) g.type = 'project';
     if (!g.createdAt) g.createdAt = todayISO();
@@ -115,9 +118,13 @@ function migrate(s) {
   });
   return s;
 }
-function save() {
+function writeLocal() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+}
+function save() {
+  writeLocal();
   queueSync();
+  queuePush();
 }
 
 let state = load();
@@ -224,7 +231,8 @@ function goalMeta(g, p) {
 }
 
 /* events: things that happen at a time (not checked off). Optional get-ready / leave-by times. */
-const evById = id => (state.events || []).find(e => e.id === id);
+const evById = id => (String(id).startsWith('g:') ? gcalEvents().find(e => e.id === id) : (state.events || []).find(e => e.id === id));
+const eventsOn = date => [...(state.events || []).filter(e => e.date === date), ...gcalEvents().filter(e => e.date === date)];
 function addMins(time, mins) {
   const [h, m] = time.split(':').map(Number);
   const t = ((h * 60 + m + mins) % 1440 + 1440) % 1440;
@@ -385,9 +393,9 @@ function eventRow(e) {
   if (e.ready) bits.push(`🪞 ${fmtTime(e.ready)}`);
   if (e.leave) bits.push(`🚗 ${fmtTime(e.leave)}`);
   return `
-  <li class="event">
-    <span class="grip r-icon" aria-hidden="true">📅</span>
-    <button class="task-main" data-event="${e.id}">
+  <li class="event ${e.google ? 'google' : ''}">
+    <span class="grip r-icon" aria-hidden="true">${e.google ? '🗓️' : '📅'}</span>
+    <button class="task-main" data-event="${esc(e.id)}">
       <span class="label">${e.start ? `<span class="time">${fmtTime(e.start)}</span> ` : ''}${esc(e.title || 'Untitled event')}</span>
       ${bits.length ? `<span class="ev-meta">${bits.join(' · ')}</span>` : ''}
     </button>
@@ -396,7 +404,7 @@ function eventRow(e) {
 // all-day events, then timed tasks + timed events in time order, then untimed tasks
 function dayItems(date) {
   const tasks = tasksForDay(date);
-  const evs = (state.events || []).filter(e => e.date === date);
+  const evs = eventsOn(date);
   const timed = [
     ...evs.filter(e => e.start).map(e => ({ k: e.start, html: eventRow(e) })),
     ...tasks.filter(t => t.time).map(t => ({ k: t.time, html: taskRow(t) })),
@@ -453,7 +461,7 @@ function weekMobile() {
   let tabs = '';
   for (let i = 0; i < 7; i++) {
     const d = addDays(ws, i);
-    const has = state.tasks.some(t => t.date === d && !t.done) || (state.events || []).some(e => e.date === d);
+    const has = state.tasks.some(t => t.date === d && !t.done) || eventsOn(d).length > 0;
     tabs += `<button class="tab ${d === ui.selDay ? 'sel' : ''} ${d === todayISO() ? 'is-today' : ''}" data-sel="${d}" data-drop-day="${d}">
       <span class="tdow">${DOW[i].slice(0, 2)}</span><span class="tnum">${parseISO(d).getDate()}</span><span class="dot ${has ? '' : 'off'}"></span></button>`;
   }
@@ -488,8 +496,12 @@ function settingsView() {
       </button>
     </section>
     <section class="card">
-      <h3>Your data</h3>
-      <p class="hint">Everything is saved on this device for now. Syncing between your phone and laptop is coming next.</p>
+      <h3>🔄 Sync between devices</h3>
+      ${syncCard()}
+    </section>
+    <section class="card">
+      <h3>🗓️ Google Calendar</h3>
+      ${gcalCard()}
     </section>
   </main>`;
 }
@@ -759,8 +771,30 @@ function eventModal(e) {
   if (e.start && e.leave && e.leave > e.start) warn.push('Your leave-by time is after the event starts.');
   if (e.ready && e.leave && e.ready > e.leave) warn.push('Your get-ready time is after your leave-by time.');
   if (e.start && e.end && e.end < e.start) warn.push('The end time is before the start time.');
-  const rem = eventReminders(e);
+  const rem = e.google && !e.ready && !e.leave && !state.settings.gcalRemind ? [] : eventReminders(e);
   const clear = f => (e[f] ? `<button class="chip" data-eclear="${f}">Clear</button>` : '');
+  if (e.google) {
+    return `
+  <div class="m-head">
+    <div class="r-title"><h3>${esc(e.title)}</h3></div>
+    <button class="x" data-close aria-label="Close">✕</button>
+  </div>
+  <p class="kind-tag">🗓️ From Google Calendar</p>
+  <div class="fields">
+    <div class="field"><span>Day</span><div class="inline ro">${longDay(e.date)}</div></div>
+    <div class="field"><span>Time</span><div class="inline ro">${e.start ? `${fmtTime(e.start)}${e.end ? ` – ${fmtTime(e.end)}` : ''}` : 'All day'}</div></div>
+    ${e.location ? `<div class="field"><span>Where</span><div class="inline ro">${esc(e.location)}</div></div>` : ''}
+    <div class="field"><span>🪞 Get ready</span><div class="inline"><input type="time" data-efield="ready" value="${e.ready || ''}" aria-label="Start getting ready at">${clear('ready')}<small>optional</small></div></div>
+    <div class="field"><span>🚗 Leave by</span><div class="inline"><input type="time" data-efield="leave" value="${e.leave || ''}" aria-label="Leave by">${clear('leave')}<small>optional</small></div></div>
+  </div>
+  <p class="hint">To change the name or time, edit it in Google Calendar. Your get-ready and leave-by times are saved here.</p>
+  ${rem.length ? `
+  <div class="steps">
+    <h4>Reminders you'll get</h4>
+    <ul class="rem-list">${rem.map(r => `<li><span class="time">${fmtTime(addMins(r.time, r.offset))}</span> ${esc(r.title)}</li>`).join('')}</ul>
+  </div>` : ''}
+  <div class="m-actions"><button class="btn primary" data-close>Done</button></div>`;
+  }
   return `
   <div class="m-head">
     <textarea class="title-input" data-efield="title" rows="1" placeholder="Event name" aria-label="Event name">${esc(e.title)}</textarea>
@@ -925,6 +959,12 @@ document.addEventListener('click', e => {
   if (d.toggle) { toggleTask(d.toggle); render(); if (ui.modal) renderModal(); return; }
 
   if (d.undo !== undefined) { undo(); return; }
+  if (d.syncact) { syncAction(d.syncact, el); return; }
+  if (d.gcalact === 'refresh') { gcal.error = null; loadCalendar(true); toast('Refreshing your calendar…'); return; }
+  if (d.gcalact === 'disconnect') {
+    if (!el.dataset.armed) { el.dataset.armed = '1'; el.textContent = 'Tap again to disconnect'; return; }
+    state.settings.gcalUrl = ''; gcal = {}; saveGcal(); save(); render(); toast('Google Calendar disconnected'); return;
+  }
   if (d.setting) { state.settings[d.setting] = !state.settings[d.setting]; save(); render(); return; }
   if (d.newEvent) {
     const ev = { id: uid(), title: '', date: d.newEvent, start: '', end: '', location: '', ready: '', leave: '' };
@@ -936,6 +976,12 @@ document.addEventListener('click', e => {
   if (d.event) { openModal({ type: 'event', id: d.event }); return; }
   if (ui.modal && ui.modal.type === 'event') {
     const ev = evById(ui.modal.id);
+    if (d.eclear && ev.google) {
+      const x = state.gcalExtras[ev.id] || {};
+      x[d.eclear] = '';
+      if (!x.ready && !x.leave) delete state.gcalExtras[ev.id]; else state.gcalExtras[ev.id] = x;
+      save(); renderModal(); render(); return;
+    }
     if (d.eclear) { ev[d.eclear] = ''; save(); renderModal(); render(); return; }
     if (d.eact === 'delete') {
       snapshot();
@@ -1092,6 +1138,14 @@ document.addEventListener('submit', e => {
   const f = e.target, input = f.querySelector('input'), val = (input.value || '').trim();
   if (!val) return;
   const kind = f.dataset.form;
+  if (kind === 'sync-join') { joinWithCode(val); return; }
+  if (kind === 'gcal') {
+    const u = val.replace(/^webcal:\/\//i, 'https://');
+    if (!/^https:\/\/[^\s]+$/i.test(u) || !/(calendar\.google\.com|icloud\.com|outlook\.)/i.test(u)) {
+      ui.gcalErr = "That doesn't look like a calendar link. Copy the \"Secret address in iCal format\" from Google Calendar's settings."; render(); return;
+    }
+    ui.gcalErr = null; state.settings.gcalUrl = u; gcal = { url: u }; saveGcal(); save(); render(); loadCalendar(true); return;
+  }
   if (kind === 'add') {
     const key = f.dataset.key;
     addTask(val, key === 'dump' ? null : key);
@@ -1128,6 +1182,12 @@ function onField(e) {
   if (d.efield && m.type === 'event') {
     const ev = evById(m.id);
     if (!ev) return;
+    if (ev.google) {
+      if (e.type !== 'change' || (d.efield !== 'ready' && d.efield !== 'leave')) return;
+      const x = state.gcalExtras[ev.id] = Object.assign({}, state.gcalExtras[ev.id], { [d.efield]: el.value || '' });
+      if (!x.ready && !x.leave) delete state.gcalExtras[ev.id];
+      save(); renderModal(); render(); return;
+    }
     if (d.efield === 'title' || d.efield === 'location') { ev[d.efield] = el.value.replace(/\n/g, ' '); save(); render(); return; }
     if (e.type !== 'change') return;
     if (d.efield === 'date') { if (el.value) ev.date = el.value; }
@@ -1341,8 +1401,10 @@ function buildSchedule() {
       add(d, t.time, -15, `⏰ In 15 min: ${t.title}`, `Starts at ${fmtTime(t.time)}. Start wrapping up what you're doing.`, `./?start=${t.id}`, `pre-${t.id}`);
       add(d, t.time, 0, `▶ Time to start: ${t.title}`, 'Tap to start (just 5 minutes) or snooze.', `./?start=${t.id}`, `start-${t.id}`);
     });
-    (state.events || []).filter(e => e.date === d && e.title).forEach(e => {
-      eventReminders(e).forEach((r, i) => add(d, r.time, r.offset, r.title, r.body, `./?event=${e.id}`, `ev-${e.id}-${i}`));
+    eventsOn(d).filter(e => e.title).forEach((e, n) => {
+      if (e.google && !e.ready && !e.leave && !state.settings.gcalRemind) return;
+      const key = e.google ? `g${n}-${d}` : e.id;
+      eventReminders(e).forEach((r, i) => add(d, r.time, r.offset, r.title, r.body, `./?event=${encodeURIComponent(e.id)}`, `ev-${key}-${i}`));
     });
     ['morning', 'night'].forEach(k => {
       const tm = routineTime(k, d);
@@ -1369,15 +1431,16 @@ function buildSchedule() {
 
 let syncTimer = null;
 function queueSync() {
-  if (!notif || !notif.on) return;
+  if (!(notif && notif.on) && !(syncInfo && syncInfo.code)) return;
   clearTimeout(syncTimer);
   syncTimer = setTimeout(syncNow, 2500);
 }
 async function syncNow() {
   clearTimeout(syncTimer);
-  if (!notif.on || !notif.id) return;
+  const device = notif.on && notif.id ? notif.id : undefined;
+  if (!device && !syncInfo.code) return;
   try {
-    await post({ device_id: notif.id, items: buildSchedule() });
+    await post({ device_id: device, account: syncInfo.code || null, items: buildSchedule() });
     notif.lastSync = Date.now(); saveNotif();
   } catch (e) {
     if (e.status === 404) { // the server forgot this phone (e.g. subscription expired): quietly sign back up
@@ -1394,7 +1457,7 @@ async function subscribeAndSync() {
   if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(publicKey) });
   notif.id = notif.id || (crypto.randomUUID ? crypto.randomUUID() : uidUUID());
   notif.key = publicKey; notif.on = true; saveNotif();
-  await post({ device_id: notif.id, subscription: sub.toJSON(), items: buildSchedule() });
+  await post({ device_id: notif.id, subscription: sub.toJSON(), account: syncInfo.code || null, items: buildSchedule() });
   notif.lastSync = Date.now(); saveNotif();
 }
 function uidUUID() {
@@ -1529,6 +1592,316 @@ function openFromUrl(href) {
   if (location.search) history.replaceState(null, '', location.pathname);
 }
 
+/* ---------- sync between devices ----------
+   A private sync code links devices to one planner stored in Supabase (the "planner" function).
+   Changes are pushed a moment after you make them; other devices pull every 30 seconds and when opened.
+   If two devices change things at the same time, the changes are merged item by item. */
+const API = 'https://mudfwqhyzobqjuwhshqf.supabase.co/functions/v1/';
+const SYNC_KEY = 'get-it-together-sync', BASE_KEY = 'get-it-together-sync-base';
+const syncInfo = (() => { try { return JSON.parse(localStorage.getItem(SYNC_KEY)) || {}; } catch (e) { return {}; } })();
+let syncBase = (() => { try { return localStorage.getItem(BASE_KEY) || ''; } catch (e) { return ''; } })();
+const saveSyncInfo = () => { try { localStorage.setItem(SYNC_KEY, JSON.stringify(syncInfo)); localStorage.setItem(BASE_KEY, syncBase); } catch (e) { /* ignore */ } };
+const normCode = c => String(c || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+const prettyCode = c => (normCode(c).match(/.{1,4}/g) || []).join('-');
+
+async function api(fn, body) {
+  const r = await fetch(API + fn, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { const err = new Error(data.error || 'request failed'); err.status = r.status; err.data = data; throw err; }
+  return data;
+}
+
+// three-way merge: base = what both devices last agreed on, local = this device, server = the other device
+function merge3(base, local, server) {
+  const j = x => JSON.stringify(x === undefined ? null : x);
+  const byId = (b, l, sv) => {
+    const B = new Map((b || []).map(x => [x.id, x])), L = new Map((l || []).map(x => [x.id, x])), S = new Map((sv || []).map(x => [x.id, x]));
+    const out = [], seen = new Set();
+    const pick = id => {
+      if (seen.has(id)) return; seen.add(id);
+      const inB = B.has(id), inL = L.has(id), inS = S.has(id);
+      if (inL && !inB) out.push(L.get(id));                       // made here
+      else if (!inL && inB) return;                                 // deleted here
+      else if (inL && inB) {
+        if (j(L.get(id)) !== j(B.get(id))) out.push(L.get(id));      // changed here
+        else if (inS) out.push(S.get(id));                           // maybe changed there
+      } else if (inS) out.push(S.get(id));                           // made there
+    };
+    (sv || []).forEach(x => pick(x.id));
+    (l || []).forEach(x => pick(x.id));
+    return out;
+  };
+  const result = {};
+  const keys = new Set([...Object.keys(server || {}), ...Object.keys(local || {})]);
+  keys.forEach(k => {
+    const b = base ? base[k] : undefined, l = local[k], sv = server[k];
+    const isList = v => Array.isArray(v) && v.every(x => x && typeof x === 'object' && 'id' in x);
+    if (isList(l) && (sv === undefined || isList(sv))) result[k] = byId(b, l, sv);
+    else if (l && sv && typeof l === 'object' && typeof sv === 'object' && !Array.isArray(l)) {
+      // objects keyed by day/id (routineLog, routineTimes, gcalExtras, settings): merge key by key
+      const o = {};
+      new Set([...Object.keys(sv), ...Object.keys(l)]).forEach(kk => {
+        const bb = b ? b[kk] : undefined;
+        const changedHere = j(l[kk]) !== j(bb);
+        const v = changedHere ? l[kk] : sv[kk];
+        if (v !== undefined) o[kk] = v;
+      });
+      result[k] = o;
+    } else result[k] = j(l) !== j(b) ? l : sv;
+  });
+  return result;
+}
+
+function applyRemote(remote, rev) {
+  const local = state;
+  const clean = JSON.stringify(local) === syncBase;
+  const merged = clean || !syncBase ? remote : merge3(JSON.parse(syncBase), local, remote);
+  state = migrate(JSON.parse(JSON.stringify(merged)));
+  syncBase = JSON.stringify(remote);
+  syncInfo.rev = rev; syncInfo.lastSync = Date.now(); syncInfo.error = null;
+  saveSyncInfo(); writeLocal();
+  if (!clean) queuePush();
+  queueSync();
+  if (state.settings.gcalUrl && gcal.url !== state.settings.gcalUrl) setTimeout(() => loadCalendar(true), 0);
+}
+
+let pushTimer = null, pushing = false, pushAgain = false;
+function queuePush() {
+  if (!syncInfo.code) return;
+  clearTimeout(pushTimer);
+  pushTimer = setTimeout(pushNow, 1500);
+}
+async function pushNow() {
+  clearTimeout(pushTimer);
+  if (!syncInfo.code) return;
+  if (pushing) { pushAgain = true; return; }
+  const snap = JSON.stringify(state);
+  if (snap === syncBase) return;
+  pushing = true;
+  try {
+    const r = await api('planner', { action: 'push', code: syncInfo.code, rev: syncInfo.rev || 0, state: JSON.parse(snap) });
+    syncInfo.rev = r.rev; syncInfo.lastSync = Date.now(); syncInfo.error = null;
+    syncBase = snap; saveSyncInfo();
+  } catch (e) {
+    if (e.status === 409 && e.data && e.data.state) {
+      applyRemote(e.data.state, e.data.rev);   // someone else saved first: merge and try again
+      refreshViews();
+      pushAgain = true;
+    } else if (e.status === 404) {
+      syncInfo.error = 'missing';
+      saveSyncInfo();
+    } else {
+      syncInfo.error = 'offline'; saveSyncInfo();
+    }
+  } finally {
+    pushing = false;
+    if (pushAgain) { pushAgain = false; setTimeout(pushNow, 400); }
+  }
+}
+async function pullNow(force) {
+  if (!syncInfo.code || pushing || drag) return;
+  // don't yank the screen out from under someone who's typing
+  const a = document.activeElement;
+  if (!force && a && a.closest && a.closest('.modal') && /INPUT|TEXTAREA|SELECT/.test(a.tagName)) return;
+  try {
+    const r = await api('planner', { action: 'pull', code: syncInfo.code });
+    if (r.rev === syncInfo.rev) {
+      syncInfo.lastSync = Date.now(); syncInfo.error = null; saveSyncInfo();
+      if (JSON.stringify(state) !== syncBase) queuePush();
+      if (ui.view === 'settings') render();
+      return;
+    }
+    applyRemote(r.state, r.rev);
+    refreshViews();
+  } catch (e) {
+    syncInfo.error = e.status === 404 ? 'missing' : 'offline';
+    saveSyncInfo();
+    if (ui.view === 'settings') render();
+  }
+}
+function refreshViews() {
+  render();
+  if (ui.modal) renderModal();
+}
+function agoText(t) {
+  if (!t) return 'not yet';
+  const m = Math.round((Date.now() - t) / 60000);
+  if (m < 1) return 'just now';
+  if (m < 60) return `${m} min ago`;
+  const h = Math.round(m / 60);
+  return h < 24 ? `${h} hr ago` : `${Math.round(h / 24)} days ago`;
+}
+const hasRealData = () => state.tasks.some(t => !/^👋 Drag me|^Tap a task to add/.test(t.title)) || state.goals.length || state.events.length
+  || state.routines.morning.items.length || state.routines.night.items.length;
+
+async function syncAction(action, btn) {
+  if (action === 'create') {
+    btn.disabled = true; btn.textContent = 'Setting up…';
+    try {
+      const r = await api('planner', { action: 'create', state });
+      syncInfo.code = r.code; syncInfo.rev = r.rev; syncInfo.lastSync = Date.now(); syncInfo.error = null;
+      syncBase = JSON.stringify(state); saveSyncInfo();
+      ui.syncStep = null; ui.showCode = true;
+      syncNow(); render();
+      toast('🔄 Sync is on!');
+    } catch (e) { ui.syncErr = "Couldn't reach the server. Check your internet and try again."; render(); }
+    return;
+  }
+  if (action === 'join') { ui.syncStep = 'join'; ui.syncErr = null; render(); const i = document.querySelector('[data-form="sync-join"] input'); if (i) i.focus(); return; }
+  if (action === 'cancel') { ui.syncStep = null; ui.syncPending = null; ui.syncErr = null; render(); return; }
+  if (action === 'replace' && ui.syncPending) { connectTo(ui.syncPending); return; }
+  if (action === 'show') { ui.showCode = !ui.showCode; render(); return; }
+  if (action === 'copy') {
+    try { await navigator.clipboard.writeText(syncInfo.code); toast('📋 Copied'); } catch (e) { toast('Press and hold the code to copy it'); }
+    return;
+  }
+  if (action === 'now') { btn.textContent = 'Syncing…'; await pushNow(); await pullNow(true); render(); toast(syncInfo.error ? "Couldn't reach the server" : '🔄 All synced'); return; }
+  if (action === 'stop') {
+    if (!btn.dataset.armed) { btn.dataset.armed = '1'; btn.textContent = 'Tap again to stop syncing'; return; }
+    syncInfo.code = null; syncInfo.rev = 0; syncInfo.error = null; syncBase = ''; saveSyncInfo();
+    ui.showCode = false;
+    if (notif.on) syncNow(); // move reminders back to just this device
+    render(); toast('Sync is off on this device. Your planner is still here.');
+  }
+}
+async function joinWithCode(raw) {
+  const code = prettyCode(raw);
+  if (normCode(code).length !== 16) { ui.syncErr = 'Sync codes have 16 letters and numbers, like ABCD-EFGH-JKMN-PQRS.'; render(); return; }
+  ui.syncErr = null; ui.syncBusy = true; render();
+  try {
+    const r = await api('planner', { action: 'pull', code });
+    ui.syncBusy = false;
+    const pending = { code, state: r.state, rev: r.rev };
+    if (hasRealData()) { ui.syncPending = pending; render(); return; }
+    connectTo(pending);
+  } catch (e) {
+    ui.syncBusy = false;
+    ui.syncErr = e.status === 404 ? "That code didn't work. Double-check it and try again." : "Couldn't reach the server. Check your internet.";
+    render();
+  }
+}
+function connectTo(p) {
+  syncInfo.code = p.code; syncInfo.rev = p.rev; syncInfo.lastSync = Date.now(); syncInfo.error = null;
+  state = migrate(JSON.parse(JSON.stringify(p.state)));
+  syncBase = JSON.stringify(p.state);
+  saveSyncInfo(); writeLocal();
+  ui.syncStep = null; ui.syncPending = null; ui.syncErr = null;
+  syncNow(); loadCalendar(true);
+  render(); toast('🔄 Connected! This device is synced.');
+}
+
+function syncCard() {
+  if (syncInfo.code) {
+    const status = syncInfo.error === 'missing' ? '⚠️ This sync code no longer works.'
+      : syncInfo.error === 'offline' ? `⚠️ Offline. Changes will sync when you're back online. (Last synced ${agoText(syncInfo.lastSync)})`
+      : `✅ Synced · ${agoText(syncInfo.lastSync)}`;
+    return `
+    <p class="sync-status">${status}</p>
+    <div class="code-box">
+      <span class="code">${ui.showCode ? esc(prettyCode(syncInfo.code)) : '••••-••••-••••-' + esc(normCode(syncInfo.code).slice(12))}</span>
+      <button class="chip" data-syncact="show">${ui.showCode ? 'Hide' : 'Show'}</button>
+      ${ui.showCode ? '<button class="chip" data-syncact="copy">Copy</button>' : ''}
+    </div>
+    <p class="hint">To add another device: open Get It Together there, go to <strong>⚙️ Settings → Sync → I have a sync code</strong>, and enter this code. Keep it private: anyone with it can see and change your planner.</p>
+    <div class="btn-row">
+      <button class="btn ghost" data-syncact="now">Sync now</button>
+      <button class="btn ghost danger" data-syncact="stop">Stop syncing</button>
+    </div>`;
+  }
+  if (ui.syncPending) {
+    return `
+    <p class="missed-note">This device already has a planner on it. Connecting will <strong>replace it</strong> with your synced planner.</p>
+    <div class="btn-row">
+      <button class="btn primary" data-syncact="replace">Replace and connect</button>
+      <button class="btn ghost" data-syncact="cancel">Cancel</button>
+    </div>`;
+  }
+  if (ui.syncStep === 'join') {
+    return `
+    <p class="hint">Enter the sync code from your other device (⚙️ Settings → Sync).</p>
+    <form data-form="sync-join" class="code-form">
+      <input name="t" placeholder="XXXX-XXXX-XXXX-XXXX" autocomplete="off" autocapitalize="characters" spellcheck="false" aria-label="Sync code">
+      <button class="btn primary" ${ui.syncBusy ? 'disabled' : ''}>${ui.syncBusy ? 'Checking…' : 'Connect'}</button>
+    </form>
+    ${ui.syncErr ? `<p class="missed-note">${ui.syncErr}</p>` : ''}
+    <button class="link" data-syncact="cancel">Cancel</button>`;
+  }
+  return `
+    <p class="hint">Use the same planner on your phone and laptop. You'll get a private sync code to enter on your other device. No account or email needed.</p>
+    ${ui.syncErr ? `<p class="missed-note">${ui.syncErr}</p>` : ''}
+    <div class="btn-row">
+      <button class="btn primary" data-syncact="create">Start syncing</button>
+      <button class="btn ghost" data-syncact="join">I have a sync code</button>
+    </div>`;
+}
+
+/* ---------- Google Calendar ----------
+   Reads your calendar's private iCal link through Supabase (the "calendar" function).
+   Events are cached on each device; your get-ready / leave-by times for them are synced. */
+const GCAL_KEY = 'get-it-together-gcal';
+let gcal = (() => { try { return JSON.parse(localStorage.getItem(GCAL_KEY)) || {}; } catch (e) { return {}; } })();
+const saveGcal = () => { try { localStorage.setItem(GCAL_KEY, JSON.stringify(gcal)); } catch (e) { /* ignore */ } };
+function gcalEvents() {
+  if (!state.settings || !state.settings.gcalUrl || gcal.url !== state.settings.gcalUrl) return [];
+  return (gcal.events || []).map(e => Object.assign({}, e, { id: 'g:' + e.id, google: true }, (state.gcalExtras || {})['g:' + e.id] || {}));
+}
+let gcalLoading = false;
+async function loadCalendar(force) {
+  const url = state.settings.gcalUrl;
+  if (!url || gcalLoading) return;
+  if (!force && gcal.url === url && Date.now() - (gcal.fetchedAt || 0) < 15 * 60000) return;
+  gcalLoading = true;
+  try {
+    const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || 'America/Chicago';
+    const r = await api('calendar', { url, tz, from: addDays(todayISO(), -14), to: addDays(todayISO(), 60) });
+    gcal = { url, events: r.events || [], fetchedAt: Date.now(), error: null };
+    saveGcal();
+    queueSync();
+  } catch (e) {
+    gcal.error = e.status === 404 ? 'notfound' : e.status === 400 ? 'badlink' : 'offline';
+    saveGcal();
+  } finally {
+    gcalLoading = false;
+    refreshViews();
+  }
+}
+function gcalCard() {
+  const url = state.settings.gcalUrl;
+  if (url) {
+    const ok = gcal.url === url && gcal.fetchedAt;
+    const err = gcal.url === url || !ok ? gcal.error : null;
+    const n = ok ? (gcal.events || []).filter(e => e.date >= todayISO()).length : 0;
+    return `
+    <p class="sync-status">${err === 'notfound' ? "⚠️ Google couldn't find that calendar. The link may have been reset. Paste the new secret address."
+      : err === 'badlink' ? "⚠️ That link doesn't look like a calendar's secret iCal address."
+      : err === 'offline' && !ok ? "⚠️ Couldn't load your calendar. Check your internet."
+      : ok ? `✅ Connected · ${n} upcoming event${n === 1 ? '' : 's'} · updated ${agoText(gcal.fetchedAt)}` : 'Loading your calendar…'}</p>
+    <button class="setting" data-setting="gcalRemind" role="switch" aria-checked="${state.settings.gcalRemind}">
+      <span><strong>10-minute reminders</strong><small>For Google events without a leave-by time</small></span>
+      <span class="switch ${state.settings.gcalRemind ? 'on' : ''}"></span>
+    </button>
+    <p class="hint">Tap any Google event in your planner to add a get-ready or leave-by time.</p>
+    <div class="btn-row">
+      <button class="btn ghost" data-gcalact="refresh">Refresh</button>
+      <button class="btn ghost danger" data-gcalact="disconnect">Disconnect</button>
+    </div>`;
+  }
+  return `
+    <p class="hint">Show your Google Calendar events in your planner. You'll need your calendar's private link (Google only shows it on a computer):</p>
+    <ol class="steps-ol small">
+      <li>On a computer, open <strong>calendar.google.com</strong>.</li>
+      <li>Click <strong>⚙️ → Settings</strong>, then click your calendar's name on the left (under "Settings for my calendars").</li>
+      <li>Scroll to <strong>Integrate calendar</strong> and copy the <strong>Secret address in iCal format</strong>.</li>
+      <li>Paste it here.</li>
+    </ol>
+    <form data-form="gcal" class="code-form">
+      <input name="t" placeholder="https://calendar.google.com/calendar/ical/…" autocomplete="off" spellcheck="false" aria-label="Secret iCal address">
+      <button class="btn primary">Connect</button>
+    </form>
+    ${ui.gcalErr ? `<p class="missed-note">${ui.gcalErr}</p>` : ''}
+    <p class="hint">Keep that link private: anyone with it can see your calendar. Changes in Google show up here within about 15 minutes.</p>`;
+}
+
 /* ---------- home screen icon ----------
    iPhones need a PNG icon, so we draw one from icon.svg. */
 function makeTouchIcon() {
@@ -1562,6 +1935,10 @@ setInterval(checkNewDay, 60000);
 const movedAtStart = rollover();
 render();
 openFromUrl(location.href);
-if (notif.on) syncNow();
+if (notif.on || syncInfo.code) syncNow();
+if (syncInfo.code) pullNow(true);
+loadCalendar(false);
+setInterval(() => { if (!document.hidden) { pullNow(false); loadCalendar(false); } }, 30000);
+document.addEventListener('visibilitychange', () => { if (!document.hidden) { pullNow(true); loadCalendar(false); } else pushNow(); });
 document.addEventListener('visibilitychange', () => { if (!document.hidden && notif.on && Date.now() - (notif.lastSync || 0) > 6 * 3600000) syncNow(); });
 if (movedAtStart) setTimeout(() => toast(`${movedAtStart} unfinished task${movedAtStart > 1 ? 's' : ''} moved back to your master list`), 400);
