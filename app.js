@@ -758,6 +758,7 @@ function eventModal(e) {
   if (e.start && e.ready && e.ready > e.start) warn.push('Your get-ready time is after the event starts.');
   if (e.start && e.leave && e.leave > e.start) warn.push('Your leave-by time is after the event starts.');
   if (e.ready && e.leave && e.ready > e.leave) warn.push('Your get-ready time is after your leave-by time.');
+  if (e.start && e.end && e.end < e.start) warn.push('The end time is before the start time.');
   const rem = eventReminders(e);
   const clear = f => (e[f] ? `<button class="chip" data-eclear="${f}">Clear</button>` : '');
   return `
@@ -771,14 +772,10 @@ function eventModal(e) {
     <div class="field"><span>Starts</span><div class="inline"><input type="time" data-efield="start" value="${e.start || ''}" aria-label="Start time">${clear('start')}</div></div>
     <div class="field"><span>Ends</span><div class="inline"><input type="time" data-efield="end" value="${e.end || ''}" aria-label="End time">${clear('end')}<small>optional</small></div></div>
     <div class="field"><span>Where</span><div class="inline"><input class="grow" data-efield="location" value="${esc(e.location)}" placeholder="Optional" aria-label="Location"></div></div>
+    <div class="field"><span>🪞 Get ready</span><div class="inline"><input type="time" data-efield="ready" value="${e.ready || ''}" aria-label="Start getting ready at">${clear('ready')}<small>optional</small></div></div>
+    <div class="field"><span>🚗 Leave by</span><div class="inline"><input type="time" data-efield="leave" value="${e.leave || ''}" aria-label="Leave by">${clear('leave')}<small>optional</small></div></div>
   </div>
-  <div class="steps">
-    <h4>Getting there <small>optional</small></h4>
-    <p class="hint">Only fill these in if they help you. Online thing? Skip them.</p>
-    <div class="field"><span>🪞 Get ready</span><div class="inline"><input type="time" data-efield="ready" value="${e.ready || ''}" aria-label="Start getting ready at">${clear('ready')}</div></div>
-    <div class="field"><span>🚗 Leave by</span><div class="inline"><input type="time" data-efield="leave" value="${e.leave || ''}" aria-label="Leave by">${clear('leave')}</div></div>
-    ${warn.map(w => `<p class="missed-note">${w}</p>`).join('')}
-  </div>
+  ${warn.map(w => `<p class="missed-note">${w}</p>`).join('')}
   ${rem.length ? `
   <div class="steps">
     <h4>Reminders you'll get</h4>
