@@ -1,7 +1,7 @@
 'use strict';
 
 /* =========================================================
-   Get It Together — v2
+   Get It Together — v3 (notifications)
    Everything is saved in this browser (localStorage) for now.
    ========================================================= */
 
@@ -93,6 +93,7 @@ function defaultState() {
     },
     routineTimes: {}, // { '2026-12-12': { morning: '10:30' } }  per-day overrides
     routineLog: {},   // { '2026-12-12': { morning: { checked: {itemId:true}, done: true } } }
+    snoozes: [],      // [{ taskId, at }]  snoozed "time to start" reminders
   };
 }
 function load() {
@@ -112,6 +113,7 @@ function migrate(s) {
 }
 function save() {
   try { localStorage.setItem(STORE_KEY, JSON.stringify(state)); } catch (e) { /* ignore */ }
+  queueSync();
 }
 
 let state = load();
@@ -294,7 +296,8 @@ function header() {
     </div>` : '';
   return `
   <header class="top">
-    <div class="brand"><span class="logo">✓</span><h1>Get It <em>Together</em></h1></div>
+    <div class="brand"><span class="logo">✓</span><h1>Get It <em>Together</em></h1>
+      <button class="bell ${notif.on ? 'on' : ''}" data-notif aria-label="Notifications">${notif.on ? '🔔' : '🔕'}</button></div>
     <nav class="views">
       <button class="${ui.view === 'week' ? 'on' : ''}" data-view="week">Week</button>
       <button class="${ui.view === 'goals' ? 'on' : ''}" data-view="goals">Goals</button>
@@ -470,11 +473,13 @@ function drawModal() {
   if (m.type === 'goal') { const g = goal(m.id); if (!g) { ui.modal = null; root.innerHTML = ''; document.body.classList.remove('modal-open'); return; } inner = goalModal(g); }
   if (m.type === 'timer') inner = timerModal();
   if (m.type === 'celebrate') inner = celebrateModal();
+  if (m.type === 'notif') inner = notifModal();
+  if (m.type === 'start') { const t = task(m.id); if (!t) { ui.modal = null; root.innerHTML = ''; document.body.classList.remove('modal-open'); return; } inner = startModal(t); }
   const prev = root.querySelector('.modal');
   const scroll = prev ? prev.scrollTop : 0;
   const anim = m.fresh ? 'anim' : '';
   m.fresh = false;
-  root.innerHTML = `<div class="overlay ${m.type === 'timer' ? 'dark' : ''} ${anim}" data-overlay><div class="modal m-${m.type} ${anim}" role="dialog" aria-modal="true">${inner}</div></div>`;
+  root.innerHTML = `<div class="overlay ${m.type === 'timer' || m.type === 'start' ? 'dark' : ''} ${anim}" data-overlay><div class="modal m-${m.type} ${anim}" role="dialog" aria-modal="true">${inner}</div></div>`;
   if (!anim) root.querySelector('.modal').scrollTop = scroll;
   document.body.classList.add('modal-open');
 }
@@ -779,6 +784,23 @@ document.addEventListener('click', e => {
 
   if (d.open) { openModal({ type: 'task', id: d.open }); return; }
   if (d.toggle) { toggleTask(d.toggle); render(); if (ui.modal) renderModal(); return; }
+
+  if (d.notif !== undefined) { openModal({ type: 'notif' }); return; }
+  if (d.nact) { notifAction(d.nact, el); return; }
+  if (d.startact && ui.modal && ui.modal.type === 'start') {
+    const t = task(ui.modal.id);
+    if (d.startact === 'now') { t.snoozes = 0; clearSnooze(t.id); save(); startTimer(t.id); return; }
+    if (d.startact === 'snooze') {
+      const at = new Date(Date.now() + 15 * 60000);
+      t.snoozes = (t.snoozes || 0) + 1;
+      clearSnooze(t.id);
+      state.snoozes.push({ taskId: t.id, at: at.toISOString() });
+      save(); syncNow();
+      closeModal();
+      toast(notif.on ? `😴 Okay. I'll remind you at ${fmtTime(`${pad(at.getHours())}:${pad(at.getMinutes())}`)}` : 'Snoozed. Turn on notifications (🔕) to get the reminder.');
+      return;
+    }
+  }
 
   if (d.checkin) {
     const res = toggleCheckin(d.checkin, d.date);
@@ -1103,6 +1125,227 @@ function endDrag(cancel) {
   render();
 }
 
+
+/* ---------- notifications ----------
+   Reminders are sent by Supabase (the "sync" and "send-due" functions).
+   The app sends its upcoming reminders whenever something changes. */
+const SYNC_URL = 'https://mudfwqhyzobqjuwhshqf.supabase.co/functions/v1/sync';
+const NOTIF_KEY = 'get-it-together-notifs';
+const notif = (() => { try { return JSON.parse(localStorage.getItem(NOTIF_KEY)) || {}; } catch (e) { return {}; } })();
+const saveNotif = () => { try { localStorage.setItem(NOTIF_KEY, JSON.stringify(notif)); } catch (e) { /* ignore */ } };
+const isIOS = /iPhone|iPad|iPod/.test(navigator.userAgent);
+const isStandalone = () => window.matchMedia('(display-mode: standalone)').matches || navigator.standalone === true;
+const pushSupported = () => 'serviceWorker' in navigator && 'PushManager' in window && 'Notification' in window;
+
+if ('serviceWorker' in navigator) {
+  navigator.serviceWorker.register('./sw.js').catch(() => {});
+  navigator.serviceWorker.addEventListener('message', e => { if (e.data && e.data.type === 'open') openFromUrl(e.data.url); });
+}
+
+function b64ToBytes(b64) {
+  const s = atob((b64 + '='.repeat((4 - b64.length % 4) % 4)).replace(/-/g, '+').replace(/_/g, '/'));
+  return Uint8Array.from(s, c => c.charCodeAt(0));
+}
+async function post(body) {
+  const r = await fetch(SYNC_URL, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) });
+  const data = await r.json().catch(() => ({}));
+  if (!r.ok) { const err = new Error(data.error || 'request failed'); err.status = r.status; throw err; }
+  return data;
+}
+function clearSnooze(taskId) {
+  state.snoozes = (state.snoozes || []).filter(s => s.taskId !== taskId);
+}
+
+// Every reminder for the next 2 weeks: 15 min heads-up + "time to start" for timed tasks and routines, plus snoozes.
+function buildSchedule() {
+  const now = Date.now(), items = [];
+  const add = (date, time, mins, title, body, url, tag) => {
+    const t = new Date(`${date}T${time}`).getTime() + mins * 60000;
+    if (t > now) items.push({ send_at: new Date(t).toISOString(), title, body, url, tag });
+  };
+  for (let i = 0; i < 14; i++) {
+    const d = addDays(todayISO(), i);
+    state.tasks.filter(t => t.date === d && t.time && !t.done).forEach(t => {
+      add(d, t.time, -15, `⏰ In 15 min: ${t.title}`, `Starts at ${fmtTime(t.time)}. Start wrapping up what you're doing.`, `./?start=${t.id}`, `pre-${t.id}`);
+      add(d, t.time, 0, `▶ Time to start: ${t.title}`, 'Tap to start (just 5 minutes) or snooze.', `./?start=${t.id}`, `start-${t.id}`);
+    });
+    ['morning', 'night'].forEach(k => {
+      const tm = routineTime(k, d);
+      if (!tm || getLog(k, d).done) return;
+      add(d, tm, -15, `${routineIcon(k)} ${routineName(k)} in 15 min`, `Starts at ${fmtTime(tm)}.`, `./?routine=${k}&date=${d}`, `pre-${k}-${d}`);
+      add(d, tm, 0, `${routineIcon(k)} Time for your ${routineName(k).toLowerCase()}`, 'Tap to see your checklist.', `./?routine=${k}&date=${d}`, `start-${k}-${d}`);
+    });
+  }
+  state.snoozes = (state.snoozes || []).filter(s => Date.parse(s.at) > now - 3600000);
+  state.snoozes.forEach(s => {
+    const t = task(s.taskId);
+    if (!t || t.done || Date.parse(s.at) <= now) return;
+    const firm = (t.snoozes || 0) >= 3;
+    items.push({
+      send_at: s.at,
+      title: firm ? `💪 Okay, for real this time: ${t.title}` : `▶ Snooze is up: ${t.title}`,
+      body: firm ? `You've snoozed this ${t.snoozes} times. Just 5 minutes. You can do 5 minutes.` : 'Tap to start or snooze again.',
+      url: `./?start=${t.id}`,
+      tag: `start-${t.id}`,
+    });
+  });
+  return items;
+}
+
+let syncTimer = null;
+function queueSync() {
+  if (!notif || !notif.on) return;
+  clearTimeout(syncTimer);
+  syncTimer = setTimeout(syncNow, 2500);
+}
+async function syncNow() {
+  clearTimeout(syncTimer);
+  if (!notif.on || !notif.id) return;
+  try {
+    await post({ device_id: notif.id, items: buildSchedule() });
+    notif.lastSync = Date.now(); saveNotif();
+  } catch (e) {
+    if (e.status === 404) { // the server forgot this phone (e.g. subscription expired): quietly sign back up
+      try { await subscribeAndSync(); } catch (err) { /* ignore */ }
+    }
+  }
+}
+async function subscribeAndSync() {
+  const reg = await navigator.serviceWorker.register('./sw.js');
+  await navigator.serviceWorker.ready;
+  const { publicKey } = await (await fetch(SYNC_URL)).json();
+  let sub = await reg.pushManager.getSubscription();
+  if (sub && notif.key && notif.key !== publicKey) { await sub.unsubscribe(); sub = null; }
+  if (!sub) sub = await reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64ToBytes(publicKey) });
+  notif.id = notif.id || (crypto.randomUUID ? crypto.randomUUID() : uidUUID());
+  notif.key = publicKey; notif.on = true; saveNotif();
+  await post({ device_id: notif.id, subscription: sub.toJSON(), items: buildSchedule() });
+  notif.lastSync = Date.now(); saveNotif();
+}
+function uidUUID() {
+  const b = crypto.getRandomValues(new Uint8Array(16));
+  b[6] = (b[6] & 15) | 64; b[8] = (b[8] & 63) | 128;
+  const h = [...b].map(x => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
+}
+
+async function notifAction(action, btn) {
+  if (action === 'on') {
+    btn.disabled = true; btn.textContent = 'Turning on…';
+    try {
+      const perm = await Notification.requestPermission();
+      if (perm !== 'granted') { ui.modal.err = 'denied'; renderModal(); return; }
+      await subscribeAndSync();
+      ui.modal.err = null; render(); renderModal();
+      toast('🔔 Notifications are on!');
+    } catch (e) {
+      ui.modal.err = 'failed'; renderModal();
+    }
+    return;
+  }
+  if (action === 'test') {
+    btn.disabled = true; btn.textContent = 'Sending…';
+    try {
+      await post({ device_id: notif.id, test: true });
+      toast('Test sent! It should show up within a minute.');
+    } catch (e) {
+      if (e.status === 404) { try { await subscribeAndSync(); await post({ device_id: notif.id, test: true }); toast('Test sent! It should show up within a minute.'); } catch (err) { toast("Couldn't send the test. Try turning notifications off and on."); } }
+      else toast("Couldn't reach the server. Check your internet.");
+    }
+    renderModal();
+    return;
+  }
+  if (action === 'off') {
+    try {
+      const reg = await navigator.serviceWorker.getRegistration();
+      const sub = reg && await reg.pushManager.getSubscription();
+      if (sub) await sub.unsubscribe();
+      if (notif.id) await post({ device_id: notif.id, unsubscribe: true });
+    } catch (e) { /* ignore */ }
+    notif.on = false; saveNotif();
+    render(); renderModal();
+    toast('🔕 Notifications are off');
+  }
+}
+
+function notifModal() {
+  const head = `
+  <div class="m-head">
+    <div class="r-title"><h3>🔔 Notifications</h3></div>
+    <button class="x" data-close aria-label="Close">✕</button>
+  </div>`;
+  const what = `
+  <ul class="notif-list">
+    <li>⏰ <span><strong>15 minutes before</strong> a timed task or routine, a heads-up.</span></li>
+    <li>▶ <span><strong>At the start time</strong>, a nudge. Tap it to <strong>Start now</strong> or <strong>Snooze 15 min</strong>.</span></li>
+    <li>💡 <span>Only tasks with a time get reminders. Give a task a time to get nudged about it.</span></li>
+  </ul>`;
+  if (isIOS && !isStandalone()) {
+    return `${head}
+    <p class="hint big-hint">iPhones only allow notifications from apps on your <strong>Home Screen</strong>.</p>
+    <ol class="steps-ol">
+      <li>Tap the <strong>Share</strong> button in Safari (the square with an arrow).</li>
+      <li>Tap <strong>Add to Home Screen</strong>, then <strong>Add</strong>.</li>
+      <li>Open Get It Together from the new icon and tap 🔕 again.</li>
+    </ol>
+    <p class="hint">Heads up: the Home Screen app starts fresh. Tasks you added in Safari stay in Safari.</p>`;
+  }
+  if (!pushSupported()) {
+    return `${head}<p class="hint big-hint">This browser can't get notifications. On iPhone, update to iOS 16.4 or newer.</p>`;
+  }
+  if (notif.on && Notification.permission === 'granted') {
+    const n = buildSchedule().length;
+    return `${head}
+    <p class="on-badge">✅ Notifications are on</p>
+    ${what}
+    <p class="hint">${n ? `${n} reminder${n > 1 ? 's' : ''} lined up for the next 2 weeks.` : 'No reminders lined up yet. Give a task or routine a time.'}</p>
+    <div class="t-actions col">
+      <button class="btn primary full" data-nact="test">Send me a test</button>
+      <button class="btn ghost full" data-nact="off">Turn off</button>
+    </div>`;
+  }
+  const err = ui.modal.err === 'denied'
+    ? '<p class="missed-note">Notifications are blocked. Open your iPhone <strong>Settings → Notifications → Get It Together</strong> and turn on Allow Notifications, then try again.</p>'
+    : ui.modal.err === 'failed' ? '<p class="missed-note">Something went wrong turning them on. Check your internet and try again.</p>' : '';
+  return `${head}
+  ${what}
+  ${err}
+  <button class="btn primary full" data-nact="on">Turn on notifications</button>`;
+}
+
+function startModal(t) {
+  const next = t.subtasks.find(s => !s.done);
+  const firm = (t.snoozes || 0) >= 3;
+  return `
+  <div class="timer-body">
+    <div class="confetti">⏰</div>
+    <p class="kicker">${firm ? 'No more snoozing (okay, maybe one more)' : "It's time"}</p>
+    <h3>${esc(t.title)}</h3>
+    ${next ? `<p class="hint">First step: <strong>${esc(next.title)}</strong></p>` : '<p class="hint">You only have to do 5 minutes.</p>'}
+    <div class="t-actions col">
+      <button class="btn primary full" data-startact="now">▶ Start now · 5 min</button>
+      <button class="btn ghost full" data-startact="snooze">😴 Snooze 15 min</button>
+      <button class="link" data-close>Not right now</button>
+    </div>
+  </div>`;
+}
+
+// Tapping a notification opens the app with ?start=<task> or ?routine=<kind>&date=<day>
+function openFromUrl(href) {
+  let q;
+  try { q = new URL(href, location.href).searchParams; } catch (e) { return; }
+  const start = q.get('start'), routine = q.get('routine'), date = q.get('date');
+  if (start && task(start) && !task(start).done) {
+    stopTimer();
+    ui.view = 'week'; render();
+    openModal({ type: 'start', id: start });
+  } else if (routine && date && state.routines[routine]) {
+    ui.view = 'week'; ui.weekStart = mondayOf(date); ui.selDay = date; render();
+    openModal({ type: 'routine', kind: routine, date, edit: false });
+  }
+  if (location.search) history.replaceState(null, '', location.pathname);
+}
+
 /* ---------- home screen icon ----------
    iPhones need a PNG icon, so we draw one from icon.svg. */
 function makeTouchIcon() {
@@ -1135,4 +1378,7 @@ setInterval(checkNewDay, 60000);
 
 const movedAtStart = rollover();
 render();
+openFromUrl(location.href);
+if (notif.on) syncNow();
+document.addEventListener('visibilitychange', () => { if (!document.hidden && notif.on && Date.now() - (notif.lastSync || 0) > 6 * 3600000) syncNow(); });
 if (movedAtStart) setTimeout(() => toast(`${movedAtStart} unfinished task${movedAtStart > 1 ? 's' : ''} moved back to your master list`), 400);

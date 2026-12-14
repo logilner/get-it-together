@@ -246,7 +246,7 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; user-select:
   .modal { width: 100%; border-radius: 24px 24px 0 0; max-height: 90vh; padding-bottom: calc(env(safe-area-inset-bottom) + 22px); }
   .overlay .modal.anim { animation: slide .25s ease; }
   .overlay.dark { place-items: center; padding: 16px; }
-  .modal.m-timer, .modal.m-celebrate { border-radius: 26px; }
+  .modal.m-timer, .modal.m-celebrate, .modal.m-start { border-radius: 26px; }
 }
 @keyframes fade { from { opacity: 0; } }
 .overlay.anim { animation: fade .15s ease; }
@@ -349,3 +349,14 @@ body.is-dragging, body.is-dragging * { cursor: grabbing !important; user-select:
 .habit-steps small { font-weight: 600; margin-left: 4px; }
 .hpill { background: var(--pill); padding: 3px 10px; border-radius: 999px; }
 .steps li.done .hpill { background: none; }
+
+/* ---------- notifications (v3) ---------- */
+.bell { width: 34px; height: 34px; border-radius: 50%; background: var(--beige); font-size: 16px; margin-left: 4px; opacity: .75; }
+.bell.on { opacity: 1; background: var(--lilac); }
+.notif-list { list-style: none; padding: 0; margin: 14px 0; display: grid; gap: 10px; }
+.notif-list li { display: flex; gap: 10px; align-items: flex-start; background: var(--paper); border-radius: 14px; padding: 11px 13px; font-size: 14.5px; line-height: 1.4; }
+.steps-ol { padding-left: 22px; line-height: 1.6; font-weight: 600; }
+.steps-ol li { margin: 6px 0; }
+.big-hint { font-size: 15px; color: var(--ink); margin-top: 12px; }
+.on-badge { display: inline-block; background: #E3F1DC; color: #3E6B2F; font-weight: 800; border-radius: 999px; padding: 6px 14px; margin: 12px 0 0; }
+.m-start .timer-body h3 { margin-bottom: 4px; }
