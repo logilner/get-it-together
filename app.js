@@ -1,7 +1,7 @@
 'use strict';
 
 /* =========================================================
-   Get It Together — v3 (notifications)
+   Get It Together — v4 (settings, events, undo)
    Everything is saved in this browser (localStorage) for now.
    ========================================================= */
 
@@ -94,6 +94,8 @@ function defaultState() {
     routineTimes: {}, // { '2026-12-12': { morning: '10:30' } }  per-day overrides
     routineLog: {},   // { '2026-12-12': { morning: { checked: {itemId:true}, done: true } } }
     snoozes: [],      // [{ taskId, at }]  snoozed "time to start" reminders
+    events: [],       // [{ id, title, date, start, end, location, ready, leave }]
+    settings: { morning: true, night: true },
   };
 }
 function load() {
@@ -104,6 +106,8 @@ function load() {
   return defaultState();
 }
 function migrate(s) {
+  s.settings = Object.assign({ morning: true, night: true }, s.settings);
+  s.events = s.events || [];
   s.goals.forEach(g => {
     if (!g.type) g.type = 'project';
     if (!g.createdAt) g.createdAt = todayISO();
@@ -193,8 +197,9 @@ function habitHistory(g) {
   return { total, streak };
 }
 // habits that show up on a given day in a given place (planner / morning / night)
+const habitPlace = g => ((g.place === 'morning' || g.place === 'night') && !state.settings[g.place] ? 'planner' : g.place);
 function habitsFor(place, date) {
-  return state.goals.filter(g => activeHabit(g) && g.place === place && g.days.includes(dowIndex(date)) && date >= (g.createdAt || ''));
+  return state.goals.filter(g => activeHabit(g) && habitPlace(g) === place && g.days.includes(dowIndex(date)) && date >= (g.createdAt || ''));
 }
 // one check-in per day, max. Returns 'celebrate' when this check-in hits the monthly target.
 function toggleCheckin(gid, date) {
@@ -216,6 +221,27 @@ function goalMeta(g, p) {
     return h.total ? `🔥 ${h.total} month${h.total > 1 ? 's' : ''} completed` : 'Habit';
   }
   return `${p.done}/${p.total} tasks`;
+}
+
+/* events: things that happen at a time (not checked off). Optional get-ready / leave-by times. */
+const evById = id => (state.events || []).find(e => e.id === id);
+function addMins(time, mins) {
+  const [h, m] = time.split(':').map(Number);
+  const t = ((h * 60 + m + mins) % 1440 + 1440) % 1440;
+  return `${pad(Math.floor(t / 60))}:${pad(t % 60)}`;
+}
+// The reminders an event sends (used for notifications and for the preview in the event screen)
+function eventReminders(e) {
+  const name = e.title || 'your event', out = [];
+  const where = e.location ? ` Heading to ${e.location}.` : '';
+  if (e.ready) out.push({ time: e.ready, offset: 0, title: `🪞 Start getting ready for ${name}`, body: e.start ? `It starts at ${fmtTime(e.start)}.` : '' });
+  if (e.leave) {
+    out.push({ time: e.leave, offset: -10, title: `🚗 Leave for ${name} in 10 minutes`, body: `Leave by ${fmtTime(e.leave)}.${where}` });
+    out.push({ time: e.leave, offset: 0, title: `🚗 Time to leave for ${name}`, body: where.trim() });
+  } else if (e.start) {
+    out.push({ time: e.start, offset: -10, title: `📅 ${name} starts in 10 minutes`, body: e.location ? `At ${e.location}.` : `Starts at ${fmtTime(e.start)}.` });
+  }
+  return out;
 }
 
 /* routines */
@@ -281,6 +307,7 @@ function render() {
   app.className = mobile ? 'is-mobile' : 'is-desktop';
   let body;
   if (ui.view === 'goals') body = goalsView();
+  else if (ui.view === 'settings') body = settingsView();
   else body = mobile ? weekMobile() : weekDesktop();
   app.innerHTML = header(mobile) + body;
 }
@@ -297,7 +324,8 @@ function header() {
   return `
   <header class="top">
     <div class="brand"><span class="logo">✓</span><h1>Get It <em>Together</em></h1>
-      <button class="bell ${notif.on ? 'on' : ''}" data-notif aria-label="Notifications">${notif.on ? '🔔' : '🔕'}</button></div>
+      <button class="bell ${notif.on ? 'on' : ''}" data-notif aria-label="Notifications">${notif.on ? '🔔' : '🔕'}</button>
+      <button class="bell gear ${ui.view === 'settings' ? 'on' : ''}" data-view="${ui.view === 'settings' ? 'week' : 'settings'}" aria-label="Settings">⚙️</button></div>
     <nav class="views">
       <button class="${ui.view === 'week' ? 'on' : ''}" data-view="week">Week</button>
       <button class="${ui.view === 'goals' ? 'on' : ''}" data-view="goals">Goals</button>
@@ -352,18 +380,45 @@ function habitRow(g, date) {
   </li>`;
 }
 
+function eventRow(e) {
+  const bits = [];
+  if (e.ready) bits.push(`🪞 ${fmtTime(e.ready)}`);
+  if (e.leave) bits.push(`🚗 ${fmtTime(e.leave)}`);
+  return `
+  <li class="event">
+    <span class="grip r-icon" aria-hidden="true">📅</span>
+    <button class="task-main" data-event="${e.id}">
+      <span class="label">${e.start ? `<span class="time">${fmtTime(e.start)}</span> ` : ''}${esc(e.title || 'Untitled event')}</span>
+      ${bits.length ? `<span class="ev-meta">${bits.join(' · ')}</span>` : ''}
+    </button>
+  </li>`;
+}
+// all-day events, then timed tasks + timed events in time order, then untimed tasks
+function dayItems(date) {
+  const tasks = tasksForDay(date);
+  const evs = (state.events || []).filter(e => e.date === date);
+  const timed = [
+    ...evs.filter(e => e.start).map(e => ({ k: e.start, html: eventRow(e) })),
+    ...tasks.filter(t => t.time).map(t => ({ k: t.time, html: taskRow(t) })),
+  ].sort((a, b) => a.k.localeCompare(b.k));
+  return evs.filter(e => !e.start).map(eventRow).join('') + timed.map(x => x.html).join('') + tasks.filter(t => !t.time).map(taskRow).join('');
+}
+
 function dayColumn(date) {
   const { num, dow } = dayLabel(date), t = todayISO();
   return `
   <section class="day ${date === t ? 'today' : ''} ${date < t ? 'past' : ''}">
     <header class="day-head" data-drop-day="${date}"><span class="num">${num}</span><span class="dow">${dow}</span></header>
-    <ul class="list routines">${routineRow('morning', date)}</ul>
+    ${state.settings.morning ? `<ul class="list routines">${routineRow('morning', date)}</ul>` : ''}
     ${habitsFor('planner', date).length ? `<ul class="list habits">${habitsFor('planner', date).map(g => habitRow(g, date)).join('')}</ul>` : ''}
-    <ul class="list" data-drop="${date}">${tasksForDay(date).map(taskRow).join('')}</ul>
-    <ul class="list routines">${routineRow('night', date)}</ul>
-    <form class="quick-add" data-form="add" data-key="${date}">
-      <input name="t" placeholder="+ Add task" autocomplete="off" enterkeyhint="done" aria-label="Add a task to ${dow}">
-    </form>
+    <ul class="list" data-drop="${date}">${dayItems(date)}</ul>
+    ${state.settings.night ? `<ul class="list routines">${routineRow('night', date)}</ul>` : ''}
+    <div class="add-row">
+      <form class="quick-add" data-form="add" data-key="${date}">
+        <input name="t" placeholder="+ Add task" autocomplete="off" enterkeyhint="done" aria-label="Add a task to ${dow}">
+      </form>
+      <button class="add-ev" data-new-event="${date}" aria-label="Add an event on ${dow}">+ Event</button>
+    </div>
   </section>`;
 }
 
@@ -398,7 +453,7 @@ function weekMobile() {
   let tabs = '';
   for (let i = 0; i < 7; i++) {
     const d = addDays(ws, i);
-    const has = state.tasks.some(t => t.date === d && !t.done);
+    const has = state.tasks.some(t => t.date === d && !t.done) || (state.events || []).some(e => e.date === d);
     tabs += `<button class="tab ${d === ui.selDay ? 'sel' : ''} ${d === todayISO() ? 'is-today' : ''}" data-sel="${d}" data-drop-day="${d}">
       <span class="tdow">${DOW[i].slice(0, 2)}</span><span class="tnum">${parseISO(d).getDate()}</span><span class="dot ${has ? '' : 'off'}"></span></button>`;
   }
@@ -408,6 +463,35 @@ function weekMobile() {
   <main class="mob">${dayColumn(ui.selDay)}</main>
   <button class="dump-fab ${ui.sheet ? 'hide' : ''}" data-sheet>🗂 Master list <span class="count">${n}</span></button>
   <div class="sheet ${ui.sheet ? 'open' : ''}">${dumpPanel(true)}</div>`;
+}
+
+function settingsView() {
+  const sw = (key, label, desc) => `
+    <button class="setting" data-setting="${key}" role="switch" aria-checked="${state.settings[key]}">
+      <span><strong>${label}</strong><small>${desc}</small></span>
+      <span class="switch ${state.settings[key] ? 'on' : ''}"></span>
+    </button>`;
+  return `
+  <main class="settings">
+    <h2>Settings</h2>
+    <section class="card">
+      <h3>Routines</h3>
+      ${sw('morning', '☀️ Morning routine', 'Shows first on every day')}
+      ${sw('night', '🌙 Night routine', 'Shows last on every day')}
+      <p class="hint">Turning a routine off hides it and its reminders. Your steps stay saved if you turn it back on. Habits you put in a hidden routine show on the planner instead.</p>
+    </section>
+    <section class="card">
+      <h3>Notifications</h3>
+      <button class="setting" data-notif>
+        <span><strong>${notif.on ? '🔔 On' : '🔕 Off'}</strong><small>Reminders for timed tasks, routines and events</small></span>
+        <span class="chev">›</span>
+      </button>
+    </section>
+    <section class="card">
+      <h3>Your data</h3>
+      <p class="hint">Everything is saved on this device for now. Syncing between your phone and laptop is coming next.</p>
+    </section>
+  </main>`;
 }
 
 /* goals */
@@ -474,6 +558,7 @@ function drawModal() {
   if (m.type === 'timer') inner = timerModal();
   if (m.type === 'celebrate') inner = celebrateModal();
   if (m.type === 'notif') inner = notifModal();
+  if (m.type === 'event') { const ev = evById(m.id); if (!ev) { ui.modal = null; root.innerHTML = ''; document.body.classList.remove('modal-open'); return; } inner = eventModal(ev); }
   if (m.type === 'start') { const t = task(m.id); if (!t) { ui.modal = null; root.innerHTML = ''; document.body.classList.remove('modal-open'); return; } inner = startModal(t); }
   const prev = root.querySelector('.modal');
   const scroll = prev ? prev.scrollTop : 0;
@@ -486,6 +571,10 @@ function drawModal() {
 function openModal(m) { m.fresh = true; ui.modal = m; renderModal(); }
 function closeModal() {
   if (ui.modal && ui.modal.type === 'timer') stopTimer();
+  if (ui.modal && ui.modal.type === 'event') {
+    const ev = evById(ui.modal.id);
+    if (ev && !ev.title.trim()) { state.events = state.events.filter(x => x.id !== ev.id); save(); }
+  }
   ui.modal = null; renderModal(); render();
 }
 
@@ -664,6 +753,44 @@ function monthGrid(g) {
   return `<div class="mgrid">${DOW.map(d => `<span class="mh">${d[0]}</span>`).join('')}${cells}</div>`;
 }
 
+function eventModal(e) {
+  const warn = [];
+  if (e.start && e.ready && e.ready > e.start) warn.push('Your get-ready time is after the event starts.');
+  if (e.start && e.leave && e.leave > e.start) warn.push('Your leave-by time is after the event starts.');
+  if (e.ready && e.leave && e.ready > e.leave) warn.push('Your get-ready time is after your leave-by time.');
+  const rem = eventReminders(e);
+  const clear = f => (e[f] ? `<button class="chip" data-eclear="${f}">Clear</button>` : '');
+  return `
+  <div class="m-head">
+    <textarea class="title-input" data-efield="title" rows="1" placeholder="Event name" aria-label="Event name">${esc(e.title)}</textarea>
+    <button class="x" data-close aria-label="Close">✕</button>
+  </div>
+  <p class="kind-tag">📅 Event</p>
+  <div class="fields">
+    <div class="field"><span>Day</span><div class="inline"><input type="date" data-efield="date" value="${e.date}" aria-label="Day"></div></div>
+    <div class="field"><span>Starts</span><div class="inline"><input type="time" data-efield="start" value="${e.start || ''}" aria-label="Start time">${clear('start')}</div></div>
+    <div class="field"><span>Ends</span><div class="inline"><input type="time" data-efield="end" value="${e.end || ''}" aria-label="End time">${clear('end')}<small>optional</small></div></div>
+    <div class="field"><span>Where</span><div class="inline"><input class="grow" data-efield="location" value="${esc(e.location)}" placeholder="Optional" aria-label="Location"></div></div>
+  </div>
+  <div class="steps">
+    <h4>Getting there <small>optional</small></h4>
+    <p class="hint">Only fill these in if they help you. Online thing? Skip them.</p>
+    <div class="field"><span>🪞 Get ready</span><div class="inline"><input type="time" data-efield="ready" value="${e.ready || ''}" aria-label="Start getting ready at">${clear('ready')}</div></div>
+    <div class="field"><span>🚗 Leave by</span><div class="inline"><input type="time" data-efield="leave" value="${e.leave || ''}" aria-label="Leave by">${clear('leave')}</div></div>
+    ${warn.map(w => `<p class="missed-note">${w}</p>`).join('')}
+  </div>
+  ${rem.length ? `
+  <div class="steps">
+    <h4>Reminders you'll get</h4>
+    <ul class="rem-list">${rem.map(r => `<li><span class="time">${fmtTime(addMins(r.time, r.offset))}</span> ${esc(r.title)}</li>`).join('')}</ul>
+    ${!notif.on ? '<p class="hint">Notifications are off. Turn them on with the 🔕 button to get these.</p>' : ''}
+  </div>` : '<p class="hint" style="margin-top:14px">Add a start time to get a reminder 10 minutes before.</p>'}
+  <div class="m-actions">
+    <button class="btn primary" data-close>Done</button>
+    <button class="btn ghost danger" data-eact="delete">Delete event</button>
+  </div>`;
+}
+
 function celebrateModal() {
   const g = goal(ui.modal.id), mk = ui.modal.month;
   return `
@@ -735,12 +862,25 @@ function timerModal() {
 
 /* ---------- toast ---------- */
 let toastTimer;
-function toast(msg) {
+function toast(msg, withUndo = false) {
   const el = document.getElementById('toast');
-  el.textContent = msg;
+  el.innerHTML = `<span>${esc(msg)}</span>${withUndo ? '<button class="undo" data-undo>Undo</button>' : ''}`;
+  el.classList.toggle('has-action', withUndo);
   el.classList.add('show');
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+  toastTimer = setTimeout(() => { el.classList.remove('show'); el.classList.remove('has-action'); }, withUndo ? 5000 : 2200);
+}
+
+/* ---------- undo: keep a copy of everything right before a delete or move ---------- */
+let undoSnap = null;
+const snapshot = () => { undoSnap = JSON.stringify(state); };
+function undo() {
+  if (!undoSnap) return;
+  state = migrate(JSON.parse(undoSnap));
+  undoSnap = null;
+  ui.modal = null; renderModal();
+  save(); render();
+  toast('↩️ Undone');
 }
 
 /* ---------- actions ---------- */
@@ -775,6 +915,8 @@ document.addEventListener('click', e => {
   if (d.sel) { ui.selDay = d.sel; render(); return; }
   if (d.sheet !== undefined) { ui.sheet = !ui.sheet; render(); return; }
   if (d.clearDone !== undefined) {
+    snapshot();
+    setTimeout(() => toast('Cleared finished tasks', true), 0);
     // finished tasks linked to a goal stay saved (so the goal keeps its progress), they just leave the list
     state.tasks = state.tasks.filter(t => t.date || !t.done || t.goalId);
     state.tasks.forEach(t => { if (!t.date && t.done) t.archived = true; });
@@ -785,6 +927,26 @@ document.addEventListener('click', e => {
   if (d.open) { openModal({ type: 'task', id: d.open }); return; }
   if (d.toggle) { toggleTask(d.toggle); render(); if (ui.modal) renderModal(); return; }
 
+  if (d.undo !== undefined) { undo(); return; }
+  if (d.setting) { state.settings[d.setting] = !state.settings[d.setting]; save(); render(); return; }
+  if (d.newEvent) {
+    const ev = { id: uid(), title: '', date: d.newEvent, start: '', end: '', location: '', ready: '', leave: '' };
+    state.events.push(ev);
+    openModal({ type: 'event', id: ev.id });
+    const ti = document.querySelector('.title-input'); if (ti) ti.focus();
+    return;
+  }
+  if (d.event) { openModal({ type: 'event', id: d.event }); return; }
+  if (ui.modal && ui.modal.type === 'event') {
+    const ev = evById(ui.modal.id);
+    if (d.eclear) { ev[d.eclear] = ''; save(); renderModal(); render(); return; }
+    if (d.eact === 'delete') {
+      snapshot();
+      state.events = state.events.filter(x => x.id !== ev.id);
+      ui.modal = null; save(); renderModal(); render();
+      toast('Event deleted', true); return;
+    }
+  }
   if (d.notif !== undefined) { openModal({ type: 'notif' }); return; }
   if (d.nact) { notifAction(d.nact, el); return; }
   if (d.startact && ui.modal && ui.modal.type === 'start') {
@@ -831,9 +993,9 @@ document.addEventListener('click', e => {
   /* task modal */
   if (ui.modal && ui.modal.type === 'task') {
     const t = task(ui.modal.id);
-    if (d.tact === 'to-dump') { moveTask(t.id, null); renderModal(); render(); return; }
+    if (d.tact === 'to-dump') { snapshot(); moveTask(t.id, null); renderModal(); render(); toast('Moved to your master list', true); return; }
     if (d.tact === 'clear-time') { t.time = null; save(); renderModal(); render(); return; }
-    if (d.tact === 'delete') { if (!confirmDelete(el)) return; state.tasks = state.tasks.filter(x => x.id !== t.id); save(); closeModal(); toast('Task deleted'); return; }
+    if (d.tact === 'delete') { snapshot(); state.tasks = state.tasks.filter(x => x.id !== t.id); save(); closeModal(); toast('Task deleted', true); return; }
     if (d.tact === 'start') { startTimer(t.id); return; }
     if (d.subToggle) {
       const s = t.subtasks.find(x => x.id === d.subToggle);
@@ -843,7 +1005,7 @@ document.addEventListener('click', e => {
       if (t.done && !wasDone) toast('Every step done. Task complete! 🎉');
       save(); renderModal(); render(); return;
     }
-    if (d.subDel) { t.subtasks = t.subtasks.filter(x => x.id !== d.subDel); if (t.subtasks.length && t.subtasks.every(x => x.done)) t.done = true; save(); renderModal(); render(); return; }
+    if (d.subDel) { snapshot(); toast('Step deleted', true); t.subtasks = t.subtasks.filter(x => x.id !== d.subDel); if (t.subtasks.length && t.subtasks.every(x => x.done)) t.done = true; save(); renderModal(); render(); return; }
   }
 
   /* routine modal */
@@ -866,7 +1028,7 @@ document.addEventListener('click', e => {
       if (log.done && !was) toast(`${routineIcon(kind)} ${routineName(kind)} done!`);
       save(); renderModal(); render(); return;
     }
-    if (d.ritemDel) { r.items = r.items.filter(i => i.id !== d.ritemDel); save(); renderModal(); render(); return; }
+    if (d.ritemDel) { snapshot(); toast('Step deleted', true); r.items = r.items.filter(i => i.id !== d.ritemDel); save(); renderModal(); render(); return; }
     if (d.ritemMove) {
       const i = r.items.findIndex(x => x.id === d.ritemMove), j = i + Number(d.dir);
       if (j >= 0 && j < r.items.length) { [r.items[i], r.items[j]] = [r.items[j], r.items[i]]; save(); renderModal(); }
@@ -897,8 +1059,9 @@ document.addEventListener('click', e => {
     if (d.gact === 'unachieve') { g.achieved = false; save(); renderModal(); render(); return; }
     if (d.gact === 'delete') {
       if (!confirmDelete(el)) return;
+      snapshot();
       state.tasks.forEach(t => { if (t.goalId === g.id) t.goalId = null; });
-      state.goals = state.goals.filter(x => x.id !== g.id); save(); closeModal(); toast('Goal deleted'); return;
+      state.goals = state.goals.filter(x => x.id !== g.id); save(); closeModal(); toast('Goal deleted', true); return;
     }
   }
 
@@ -965,6 +1128,15 @@ document.addEventListener('submit', e => {
 function onField(e) {
   const el = e.target, d = el.dataset, m = ui.modal;
   if (!m) return;
+  if (d.efield && m.type === 'event') {
+    const ev = evById(m.id);
+    if (!ev) return;
+    if (d.efield === 'title' || d.efield === 'location') { ev[d.efield] = el.value.replace(/\n/g, ' '); save(); render(); return; }
+    if (e.type !== 'change') return;
+    if (d.efield === 'date') { if (el.value) ev.date = el.value; }
+    else ev[d.efield] = el.value || '';
+    save(); renderModal(); render(); return;
+  }
   if (d.tfield && m.type === 'task') {
     const t = task(m.id);
     if (d.tfield === 'title') { t.title = el.value.replace(/\n/g, ' '); save(); render(); return; }
@@ -1107,17 +1279,20 @@ function endDrag(cancel) {
   d.ghost.remove();
   document.querySelectorAll('.drop-hover').forEach(n => n.classList.remove('drop-hover'));
   if (!cancel && d.target) {
+    snapshot();
+    const fromDate = task(d.id).date;
     if (d.target.kind === 'list') {
       const ids = [];
       for (const c of d.target.list.children) {
         if (c === d.ph) ids.push(d.id);
         else if (c.dataset && c.dataset.id && c.dataset.id !== d.id) ids.push(c.dataset.id);
       }
-      moveTask(d.id, d.target.key === 'dump' ? null : d.target.key, ids);
+      const to = d.target.key === 'dump' ? null : d.target.key;
+      moveTask(d.id, to, ids);
+      if (fromDate !== to) toast(to ? `Moved to ${DOW_LONG[dowIndex(to)]}` : 'Moved to your master list', true);
     } else {
-      const before = task(d.id).date;
       moveTask(d.id, d.target.key, null);
-      if (before !== d.target.key) toast(`Moved to ${DOW_LONG[dowIndex(d.target.key)]}`);
+      if (fromDate !== d.target.key) toast(`Moved to ${DOW_LONG[dowIndex(d.target.key)]}`, true);
     }
   }
   justDragged = true;
@@ -1169,9 +1344,12 @@ function buildSchedule() {
       add(d, t.time, -15, `⏰ In 15 min: ${t.title}`, `Starts at ${fmtTime(t.time)}. Start wrapping up what you're doing.`, `./?start=${t.id}`, `pre-${t.id}`);
       add(d, t.time, 0, `▶ Time to start: ${t.title}`, 'Tap to start (just 5 minutes) or snooze.', `./?start=${t.id}`, `start-${t.id}`);
     });
+    (state.events || []).filter(e => e.date === d && e.title).forEach(e => {
+      eventReminders(e).forEach((r, i) => add(d, r.time, r.offset, r.title, r.body, `./?event=${e.id}`, `ev-${e.id}-${i}`));
+    });
     ['morning', 'night'].forEach(k => {
       const tm = routineTime(k, d);
-      if (!tm || getLog(k, d).done) return;
+      if (!state.settings[k] || !tm || getLog(k, d).done) return;
       add(d, tm, -15, `${routineIcon(k)} ${routineName(k)} in 15 min`, `Starts at ${fmtTime(tm)}.`, `./?routine=${k}&date=${d}`, `pre-${k}-${d}`);
       add(d, tm, 0, `${routineIcon(k)} Time for your ${routineName(k).toLowerCase()}`, 'Tap to see your checklist.', `./?routine=${k}&date=${d}`, `start-${k}-${d}`);
     });
@@ -1278,6 +1456,7 @@ function notifModal() {
   <ul class="notif-list">
     <li>⏰ <span><strong>15 minutes before</strong> a timed task or routine, a heads-up.</span></li>
     <li>▶ <span><strong>At the start time</strong>, a nudge. Tap it to <strong>Start now</strong> or <strong>Snooze 15 min</strong>.</span></li>
+    <li>📅 <span><strong>Events</strong>: a reminder to start getting ready and to leave (if you set those times), or 10 minutes before it starts.</span></li>
     <li>💡 <span>Only tasks with a time get reminders. Give a task a time to get nudged about it.</span></li>
   </ul>`;
   if (isIOS && !isStandalone()) {
@@ -1334,7 +1513,14 @@ function startModal(t) {
 function openFromUrl(href) {
   let q;
   try { q = new URL(href, location.href).searchParams; } catch (e) { return; }
-  const start = q.get('start'), routine = q.get('routine'), date = q.get('date');
+  const start = q.get('start'), routine = q.get('routine'), date = q.get('date'), ev = q.get('event');
+  if (ev && evById(ev)) {
+    const e = evById(ev);
+    ui.view = 'week'; ui.weekStart = mondayOf(e.date); ui.selDay = e.date; render();
+    openModal({ type: 'event', id: ev });
+    if (location.search) history.replaceState(null, '', location.pathname);
+    return;
+  }
   if (start && task(start) && !task(start).done) {
     stopTimer();
     ui.view = 'week'; render();
